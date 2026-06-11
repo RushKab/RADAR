@@ -291,12 +291,9 @@ class Mixer:
         Convert 8-bit unsigned ADC to 18-bit signed.
         RTL: adc_signed_w = {1'b0, adc_data, {9{1'b0}}} -
                             {1'b0, {8{1'b1}}, {9{1'b0}}} / 2
-
-        Verilog '/' binds tighter than '-', so the division applies
-        only to the second concatenation:
-            {1'b0, 8'hFF, 9'b0} = 0x1FE00
-            0x1FE00 / 2 = 0xFF00 = 65280
-        Result: (adc_data << 9) - 0xFF00
+        = (adc_data << 9) - (0xFF << 9) / 2
+        = (adc_data << 9) - (0xFF << 8)  [integer division]
+        = (adc_data << 9) - 0x7F80
         """
         adc_data_8bit = adc_data_8bit & 0xFF
         # {1'b0, adc_data, 9'b0} = adc_data << 9, zero-padded to 18 bits
@@ -712,15 +709,24 @@ class DDCInputInterface:
 # FFT Engine (1024-point radix-2 DIT, in-place, 32-bit internal)
 # =============================================================================
 
-def load_twiddle_rom(filepath=None):
+def load_twiddle_rom(filepath=None, n=2048):
     """
-    Load 256-entry quarter-wave cosine ROM from hex file.
-    Returns list of 256 signed 16-bit integers.
+    Load quarter-wave cosine ROM from hex file.
+    Returns list of N/4 signed 16-bit integers.
+
+    For N=2048: loads fft_twiddle_2048.mem (512 entries).
+    For N=1024: loads fft_twiddle_1024.mem (256 entries).
+    For N=16:   loads fft_twiddle_16.mem (4 entries).
     """
     if filepath is None:
         # Default path relative to this file
         base = os.path.dirname(os.path.abspath(__file__))
-        filepath = os.path.join(base, '..', '..', 'fft_twiddle_1024.mem')
+        if n == 2048:
+            filepath = os.path.join(base, '..', '..', 'fft_twiddle_2048.mem')
+        elif n == 16:
+            filepath = os.path.join(base, '..', '..', 'fft_twiddle_16.mem')
+        else:
+            filepath = os.path.join(base, '..', '..', 'fft_twiddle_1024.mem')
 
     values = []
     with open(filepath) as f:
@@ -758,21 +764,35 @@ def _twiddle_lookup(k, n, cos_rom):
     return sign_extend((-cos_rom[n2 - k]) & 0xFFFF, 16), cos_rom[k - n4]
 
 
+def _conv_round_shift1(val: int) -> int:
+    """Convergent-rounding (round-half-to-even) divide by 2.
+
+    Mirrors fft_engine.v conv_round_shift1(): adds 1 to the >>>1 result iff
+    both bit0 and bit1 of the input are set. Identical sim/silicon behavior
+    when the LogiCORE FFT v9.1 is set to convergent_rounding mode.
+    """
+    return (val + ((val >> 1) & val & 1)) >> 1
+
+
 class FFTEngine:
     """
     Bit-accurate model of fft_engine.v
 
-    1024-point radix-2 DIT FFT/IFFT.
+    2048-point radix-2 DIT FFT/IFFT.
     Internal: 32-bit signed working data.
     Twiddle: 16-bit Q15 from quarter-wave cosine ROM.
     Butterfly: multiply 32x16->49 bits, >>>15, add/subtract.
-    Output: saturate 32->16 bits. IFFT also >>>LOG2N before saturate.
+
+    AUDIT-C10/C-8 (2026-05-01): per-stage convergent-rounding >>>1 added at
+    every BF_WRITE to mirror LogiCORE FFT v9.1 scaled-mode schedule
+    [1,1,…,1] = total /N. FWD and INV both apply /N → output is the
+    textbook unitary FFT.
     """
 
-    def __init__(self, n=1024, twiddle_file=None):
+    def __init__(self, n=2048, twiddle_file=None):
         self.N = n
         self.LOG2N = n.bit_length() - 1
-        self.cos_rom = load_twiddle_rom(twiddle_file)
+        self.cos_rom = load_twiddle_rom(twiddle_file, n=n)
         # Working memory (32-bit signed I/Q pairs)
         self.mem_re = [0] * n
         self.mem_im = [0] * n
@@ -786,26 +806,31 @@ class FFTEngine:
             val >>= 1
         return result
 
-    def compute(self, in_re, in_im, inverse=False):
+    def compute(self, in_re, in_im, inverse=False, data_width=16):
         """
         Run full FFT or IFFT.
 
         Args:
-            in_re: list of N signed 16-bit real inputs
-            in_im: list of N signed 16-bit imag inputs
+            in_re: list of N signed real inputs (data_width bits)
+            in_im: list of N signed imag inputs (data_width bits)
             inverse: True for IFFT
+            data_width: input/output width matching iverilog fft_engine.v
+                DATA_W (16 or 32). 32 is used by MatchedFilterChain since
+                PR-O.7 to carry the conjugate-mult Q30 product into the
+                IFFT without truncation.
 
         Returns:
-            (out_re, out_im): lists of N signed 16-bit outputs
+            (out_re, out_im): lists of N signed integers, data_width bits.
         """
         n = self.N
         log2n = self.LOG2N
+        mask = (1 << data_width) - 1
 
-        # LOAD: sign-extend 16->32 and store at bit-reversed addresses
+        # LOAD: sign-extend to INTERNAL_W (32) and store at bit-reversed addr
         for i in range(n):
             br = self._bit_reverse(i, log2n)
-            self.mem_re[br] = sign_extend(in_re[i] & 0xFFFF, 16)
-            self.mem_im[br] = sign_extend(in_im[i] & 0xFFFF, 16)
+            self.mem_re[br] = sign_extend(in_re[i] & mask, data_width)
+            self.mem_im[br] = sign_extend(in_im[i] & mask, data_width)
 
         # COMPUTE: LOG2N stages of butterflies
         for stage in range(log2n):
@@ -840,26 +865,26 @@ class FFTEngine:
                 t_re = prod_re >> 15
                 t_im = prod_im >> 15
 
-                # Add/subtract
-                self.mem_re[even] = a_re + t_re
-                self.mem_im[even] = a_im + t_im
-                self.mem_re[odd] = a_re - t_re
-                self.mem_im[odd] = a_im - t_im
+                # Add/subtract, then per-stage convergent-rounding >>>1 to match
+                # LogiCORE FFT v9.1 scaled-mode schedule [1,…,1] (AUDIT-C10/C-8).
+                # Same in FWD and INV — see fft_engine.v conv_round_shift1().
+                sum_re = a_re + t_re
+                sum_im = a_im + t_im
+                dif_re = a_re - t_re
+                dif_im = a_im - t_im
+                self.mem_re[even] = _conv_round_shift1(sum_re)
+                self.mem_im[even] = _conv_round_shift1(sum_im)
+                self.mem_re[odd]  = _conv_round_shift1(dif_re)
+                self.mem_im[odd]  = _conv_round_shift1(dif_im)
 
-        # OUTPUT: read in linear order, saturate to 16 bits
+        # OUTPUT: read in linear order, saturate to data_width bits.
+        # /N has already been applied across LOG2N stages; no extra >>>LOG2N
+        # for IFFT.
         out_re = []
         out_im = []
         for i in range(n):
-            re_val = self.mem_re[i]
-            im_val = self.mem_im[i]
-
-            if inverse:
-                # IFFT: >>>LOG2N before saturate
-                re_val = re_val >> log2n
-                im_val = im_val >> log2n
-
-            out_re.append(saturate(re_val, 16))
-            out_im.append(saturate(im_val, 16))
+            out_re.append(saturate(self.mem_re[i], data_width))
+            out_im.append(saturate(self.mem_im[i], data_width))
 
         return out_re, out_im
 
@@ -870,17 +895,19 @@ class FFTEngine:
 
 class FreqMatchedFilter:
     """
-    Bit-accurate model of frequency_matched_filter.v
+    Bit-accurate model of frequency_matched_filter.v.
 
     Conjugate multiply: (a + jb) * conj(c + jd) = (ac+bd) + j(bc-ad)
 
-    4-stage pipeline:
-      P1: Register inputs
+    PR-O.7 (2026-05-02): output widened to full 32-bit Q30. The matched-
+    filter chain feeds the Q30 product directly into the IFFT instead of
+    truncating to Q15 — see project_mf_chain_dynrange_defect_2026-05-02.
+
+    Pipeline:
+      P1: Register inputs (16-bit Q15)
       P2: Four 16x16 multiplies -> 32-bit products
       P3: Add: real_sum = ac + bd, imag_sum = bc - ad (32-bit Q30)
-      P4: Round (+ 1<<14), saturate, extract [30:15] -> 16-bit Q15
-
-    For batch processing, we compute all samples directly.
+      P4: Pass Q30 through (no >>15+saturate)
     """
 
     @staticmethod
@@ -888,36 +915,25 @@ class FreqMatchedFilter:
         """
         Compute one conjugate multiply with exact RTL arithmetic.
 
-        Returns (out_re, out_im) as signed 16-bit.
+        Returns (out_re, out_im) as signed 32-bit Q30.
         """
         a = sign_extend(sig_re & 0xFFFF, 16)
         b = sign_extend(sig_im & 0xFFFF, 16)
         c = sign_extend(ref_re & 0xFFFF, 16)
         d = sign_extend(ref_im & 0xFFFF, 16)
 
-        # Stage 2: 16x16 multiplies -> 32-bit signed
+        # 16x16 multiplies -> 32-bit signed (Q30 when inputs are Q15)
         ac = a * c
         bd = b * d
         bc = b * c
         ad = a * d
 
-        # Stage 3: accumulate (Q30)
+        # Accumulate (Q30, 32-bit container — exact, no rounding/saturate)
         real_sum = ac + bd
         imag_sum = bc - ad
 
-        # Stage 4: round + saturate + extract [30:15]
-        def round_sat_extract(q30_val):
-            rounded = q30_val + (1 << 14)
-            # Saturation check
-            if rounded > 0x3FFF8000:
-                return 0x7FFF
-            if rounded < -0x3FFF8000:
-                return sign_extend(0x8000, 16)
-            return sign_extend((rounded >> 15) & 0xFFFF, 16)
-
-        out_re = round_sat_extract(real_sum)
-        out_im = round_sat_extract(imag_sum)
-        return out_re, out_im
+        return sign_extend(real_sum & 0xFFFFFFFF, 32), \
+               sign_extend(imag_sum & 0xFFFFFFFF, 32)
 
     @staticmethod
     def process_block(sig_re, sig_im, ref_re, ref_im):
@@ -940,40 +956,60 @@ class FreqMatchedFilter:
 
 class MatchedFilterChain:
     """
-    Complete matched filter: FFT(signal) * conj(FFT(ref)) -> IFFT
+    Complete matched filter: FFT(signal) * conj(FFT(ref)) -> IFFT.
+
+    Mirrors matched_filter_processing_chain.v exactly. PR-O.7 (2026-05-02)
+    widened the path between conj-mult and IFFT to 32-bit Q30 — the chain's
+    bridge runs DATA_W=32, FWD passes sign-extend their 16-bit ADC/ref
+    inputs, FWD outputs sat-truncate back to 16-bit before sig_buf/ref_buf,
+    the conj-mult emits Q30 directly, and the IFFT consumes 32-bit input
+    + emits 32-bit output. The chain saturates the IFFT output to 16-bit
+    on the way to range_profile_*. See project_mf_chain_dynrange_defect_
+    2026-05-02 for the BFP-era origin of the dynamic-range issue.
 
     Uses a single FFTEngine instance (as in RTL, engine is reused).
     """
 
-    def __init__(self, fft_size=1024, twiddle_file=None):
+    def __init__(self, fft_size=2048, twiddle_file=None):
         self.fft_size = fft_size
         self.fft = FFTEngine(n=fft_size, twiddle_file=twiddle_file)
         self.conj_mult = FreqMatchedFilter()
 
     def process(self, sig_re, sig_im, ref_re, ref_im):
         """
-        Run matched filter on 1024-sample signal + reference.
+        Run matched filter on signal + reference.
 
         Args:
-            sig_re/im: signal I/Q (16-bit signed, 1024 samples)
-            ref_re/im: reference chirp I/Q (16-bit signed, 1024 samples)
+            sig_re/im: signal I/Q (16-bit signed, fft_size samples)
+            ref_re/im: reference chirp I/Q (16-bit signed, fft_size samples)
 
         Returns:
-            (range_profile_re, range_profile_im): 1024 x 16-bit signed
+            (range_profile_re, range_profile_im): fft_size x 16-bit signed.
         """
-        # Forward FFT of signal
-        sig_fft_re, sig_fft_im = self.fft.compute(sig_re, sig_im, inverse=False)
+        # Forward FFT of signal — bridge feeds sign-extended 32-bit input;
+        # output sat-truncated back to 16-bit for sig_buf storage.
+        sig_fft_re, sig_fft_im = self.fft.compute(
+            sig_re, sig_im, inverse=False, data_width=32)
+        sig_fft_re = [saturate(v, 16) for v in sig_fft_re]
+        sig_fft_im = [saturate(v, 16) for v in sig_fft_im]
 
         # Forward FFT of reference (same engine, reused)
-        ref_fft_re, ref_fft_im = self.fft.compute(ref_re, ref_im, inverse=False)
+        ref_fft_re, ref_fft_im = self.fft.compute(
+            ref_re, ref_im, inverse=False, data_width=32)
+        ref_fft_re = [saturate(v, 16) for v in ref_fft_re]
+        ref_fft_im = [saturate(v, 16) for v in ref_fft_im]
 
-        # Conjugate multiply
+        # Conjugate multiply — full 32-bit Q30 product (PR-O.7).
         prod_re, prod_im = self.conj_mult.process_block(
             sig_fft_re, sig_fft_im, ref_fft_re, ref_fft_im
         )
 
-        # Inverse FFT
-        range_re, range_im = self.fft.compute(prod_re, prod_im, inverse=True)
+        # Inverse FFT — consumes the 32-bit Q30 product directly. Output is
+        # 32-bit; saturate to 16-bit at the chain output boundary.
+        range_re, range_im = self.fft.compute(
+            prod_re, prod_im, inverse=True, data_width=32)
+        range_re = [saturate(v, 16) for v in range_re]
+        range_im = [saturate(v, 16) for v in range_im]
 
         return range_re, range_im
 
@@ -987,27 +1023,27 @@ class RangeBinDecimator:
     Bit-accurate model of range_bin_decimator.v
 
     Three modes:
-      00: Simple decimation (take center sample at index 8)
+      00: Simple decimation (take center sample at index 2)
       01: Peak detection (max |I|+|Q|)
-      10: Averaging (sum >> 4, truncation)
+      10: Averaging (sum >> 2, truncation)
       11: Reserved (output 0)
     """
 
-    DECIMATION_FACTOR = 16
-    OUTPUT_BINS = 64
+    DECIMATION_FACTOR = 4
+    OUTPUT_BINS = 512
 
     @staticmethod
     def decimate(range_re, range_im, mode=1, start_bin=0):
         """
-        Decimate 1024 range bins to 64.
+        Decimate 2048 range bins to 512.
 
         Args:
-            range_re/im: 1024 x signed 16-bit
+            range_re/im: 2048 x signed 16-bit
             mode: 0=center, 1=peak, 2=average, 3=zero
-            start_bin: first input bin to process (0-1023)
+            start_bin: first input bin to process (0-2047)
 
         Returns:
-            (out_re, out_im): 64 x signed 16-bit
+            (out_re, out_im): 512 x signed 16-bit
         """
         out_re = []
         out_im = []
@@ -1055,9 +1091,9 @@ class RangeBinDecimator:
                     if idx < len(range_re):
                         sum_re += sign_extend(range_re[idx] & 0xFFFF, 16)
                         sum_im += sign_extend(range_im[idx] & 0xFFFF, 16)
-                # Truncate (arithmetic right shift by 4), take 16 bits
-                out_re.append(sign_extend((sum_re >> 4) & 0xFFFF, 16))
-                out_im.append(sign_extend((sum_im >> 4) & 0xFFFF, 16))
+                # Truncate (arithmetic right shift by 2), take 16 bits
+                out_re.append(sign_extend((sum_re >> 2) & 0xFFFF, 16))
+                out_im.append(sign_extend((sum_im >> 2) & 0xFFFF, 16))
 
             else:
                 # Mode 3: reserved, output 0
@@ -1068,48 +1104,69 @@ class RangeBinDecimator:
 
 
 # =============================================================================
-# Doppler Processor (Hamming window + dual 16-point FFT)
+# Doppler Processor (Dolph-Chebyshev window + dual 16-point FFT)
 # =============================================================================
 
-# Hamming window LUT (16 entries, 16-bit unsigned Q15)
-# Matches doppler_processor.v window_coeff[0:15]
-# w[n] = 0.54 - 0.46 * cos(2*pi*n/15), n=0..15, symmetric
-HAMMING_WINDOW = [
-    0x0A3D, 0x0E5C, 0x1B6D, 0x3088, 0x4B33, 0x6573, 0x7642, 0x7F62,
-    0x7F62, 0x7642, 0x6573, 0x4B33, 0x3088, 0x1B6D, 0x0E5C, 0x0A3D,
+# Doppler window LUT — 16-pt Dolph-Chebyshev, 60 dB equiripple sidelobes,
+# Q15 unsigned. Mirrored in doppler_processor.v window_coeff[0..15].
+#
+# Generated by:  scipy.signal.windows.chebwin(16, at=60, sym=True), then
+#                Q15 = round(w * 32767).
+#
+# Chosen for counter-UAS Doppler (PR-M, 2026-05-01) — beats sym Hamming
+# by 20 dB on peak sidelobes at a 0.37 dB in-bin SNR cost. See PR-M
+# commit message for the full window-comparison table.
+DOPPLER_WINDOW_COEFF = [
+    0x0315, 0x0A1A, 0x1757, 0x2B35, 0x440C, 0x5DF2, 0x739E, 0x7FFF,
+    0x7FFF, 0x739E, 0x5DF2, 0x440C, 0x2B35, 0x1757, 0x0A1A, 0x0315,
 ]
 
 
 class DopplerProcessor:
     """
-    Bit-accurate model of doppler_processor_optimized.v (dual 16-pt FFT architecture).
+    Bit-accurate model of doppler_processor_optimized.v (per-subframe 16-pt FFT).
 
-    The staggered-PRF frame has 32 chirps total:
-      - Sub-frame 0 (long PRI):  chirps 0-15  -> 16-pt Hamming -> 16-pt FFT -> bins 0-15
-      - Sub-frame 1 (short PRI): chirps 16-31 -> 16-pt Hamming -> 16-pt FFT -> bins 16-31
+    PR-F: 48 chirps total, 3 sub-frames (SHORT/MEDIUM/LONG):
+      - Sub-frame 0 (SHORT PRI):  chirps  0..15 -> 16-pt Cheby -> 16-pt FFT -> bins  0..15
+      - Sub-frame 1 (MEDIUM PRI): chirps 16..31 -> 16-pt Cheby -> 16-pt FFT -> bins 16..31
+      - Sub-frame 2 (LONG PRI):   chirps 32..47 -> 16-pt Cheby -> 16-pt FFT -> bins 32..47
 
-    Output: doppler_bin[4:0] = {sub_frame_id, bin_in_subframe[3:0]}
-    Total output per range bin: 32 bins (16 + 16), same interface as before.
+    Output: doppler_bin[5:0] = {sub_frame_id[1:0], bin_in_subframe[3:0]}
+    Total output per range bin: 48 bins (3 x 16).
+
+    NUM_SUBFRAMES is parameterised so legacy 2-subframe call sites still work
+    (set CHIRPS_PER_FRAME=32, NUM_SUBFRAMES=2). Default tracks production.
     """
 
     DOPPLER_FFT_SIZE = 16     # Per sub-frame
-    RANGE_BINS = 64
-    CHIRPS_PER_FRAME = 32
+    RANGE_BINS = 512
     CHIRPS_PER_SUBFRAME = 16
+    NUM_SUBFRAMES = 3
+    CHIRPS_PER_FRAME = NUM_SUBFRAMES * CHIRPS_PER_SUBFRAME  # 48
 
-    def __init__(self, twiddle_file_16=None):
+    def __init__(self, twiddle_file_16=None, num_subframes=None,
+                 chirps_per_frame=None):
         """
         For 16-point FFT, we need the 16-point twiddle file.
         If not provided, we generate twiddle factors mathematically
         (cos(2*pi*k/16) for k=0..3, quarter-wave ROM with 4 entries).
+
+        num_subframes / chirps_per_frame override the class defaults for
+        legacy 2-subframe co-sim or future variants.
         """
         self.fft16 = None
         self._twiddle_file_16 = twiddle_file_16
+        if num_subframes is not None:
+            self.NUM_SUBFRAMES = num_subframes
+            self.CHIRPS_PER_FRAME = self.NUM_SUBFRAMES * self.CHIRPS_PER_SUBFRAME
+        if chirps_per_frame is not None:
+            self.CHIRPS_PER_FRAME = chirps_per_frame
+            self.NUM_SUBFRAMES = chirps_per_frame // self.CHIRPS_PER_SUBFRAME
 
     @staticmethod
     def window_multiply(data_16, window_16):
         """
-        Hamming window multiply matching RTL:
+        Window multiply matching RTL (Dolph-Chebyshev coefficients in DOPPLER_WINDOW_COEFF):
           product = data * window  (16x16 -> 32-bit signed)
           rounded = product + (1 << 14)
           result  = rounded >> 15  (arithmetic right shift)
@@ -1126,20 +1183,20 @@ class DopplerProcessor:
 
     def process_frame(self, chirp_data_i, chirp_data_q):
         """
-        Process one complete Doppler frame using dual 16-pt FFTs.
+        Process one complete Doppler frame using NUM_SUBFRAMES x 16-pt FFTs.
 
         Args:
-            chirp_data_i: 2D array [32 chirps][64 range bins] of signed 16-bit I
-            chirp_data_q: 2D array [32 chirps][64 range bins] of signed 16-bit Q
+            chirp_data_i: 2D array [CHIRPS_PER_FRAME][RANGE_BINS] of signed 16-bit I
+            chirp_data_q: 2D array [CHIRPS_PER_FRAME][RANGE_BINS] of signed 16-bit Q
 
         Returns:
-            (doppler_map_i, doppler_map_q): 2D arrays [64 range bins][32 doppler bins]
-                                            of signed 16-bit
-                                            Bins 0-15 = sub-frame 0 (long PRI)
-                                            Bins 16-31 = sub-frame 1 (short PRI)
+            (doppler_map_i, doppler_map_q): 2D arrays
+              [RANGE_BINS][NUM_SUBFRAMES * DOPPLER_FFT_SIZE] of signed 16-bit.
+              Sub-frame s occupies bins [s*16 .. s*16+15].
         """
         doppler_map_i = []
         doppler_map_q = []
+        total_bins = self.NUM_SUBFRAMES * self.DOPPLER_FFT_SIZE
 
         # Generate 16-pt twiddle factors (quarter-wave cos, 4 entries)
         # cos(2*pi*k/16) for k=0..3
@@ -1158,12 +1215,11 @@ class DopplerProcessor:
         fft16.mem_im = [0] * 16
 
         for rbin in range(self.RANGE_BINS):
-            # Output bins for this range bin: 32 total (16 from each sub-frame)
-            out_re = [0] * 32
-            out_im = [0] * 32
+            out_re = [0] * total_bins
+            out_im = [0] * total_bins
 
             # Process each sub-frame independently
-            for sf in range(2):
+            for sf in range(self.NUM_SUBFRAMES):
                 chirp_start = sf * self.CHIRPS_PER_SUBFRAME
                 bin_offset = sf * self.DOPPLER_FFT_SIZE
 
@@ -1175,17 +1231,15 @@ class DopplerProcessor:
                     re_val = sign_extend(chirp_data_i[chirp][rbin] & 0xFFFF, 16)
                     im_val = sign_extend(chirp_data_q[chirp][rbin] & 0xFFFF, 16)
 
-                    # Apply 16-pt Hamming window (index = c within sub-frame)
-                    win_re = self.window_multiply(re_val, HAMMING_WINDOW[c])
-                    win_im = self.window_multiply(im_val, HAMMING_WINDOW[c])
+                    # Apply 16-pt Dolph-Chebyshev window (index = c within sub-frame)
+                    win_re = self.window_multiply(re_val, DOPPLER_WINDOW_COEFF[c])
+                    win_im = self.window_multiply(im_val, DOPPLER_WINDOW_COEFF[c])
 
                     fft_in_re.append(win_re)
                     fft_in_im.append(win_im)
 
-                # 16-point forward FFT
                 fft_out_re, fft_out_im = fft16.compute(fft_in_re, fft_in_im, inverse=False)
 
-                # Pack into output: sub-frame 0 -> bins 0-15, sub-frame 1 -> bins 16-31
                 for b in range(self.DOPPLER_FFT_SIZE):
                     out_re[bin_offset + b] = fft_out_re[b]
                     out_im[bin_offset + b] = fft_out_im[b]
@@ -1216,7 +1270,7 @@ class SignalChain:
     IF_FREQ = 120_000_000    # IF frequency
     FTW_120MHZ = 0x4CCCCCCD  # Phase increment for 120 MHz at 400 MSPS
 
-    def __init__(self, twiddle_file_1024=None, twiddle_file_16=None):
+    def __init__(self, twiddle_file_2048=None, twiddle_file_16=None):
         self.nco = NCO()
         self.mixer = Mixer()
         self.cic_i = CICDecimator()
@@ -1224,7 +1278,7 @@ class SignalChain:
         self.fir_i = FIRFilter()
         self.fir_q = FIRFilter()
         self.ddc_interface = DDCInputInterface()
-        self.matched_filter = MatchedFilterChain(fft_size=1024, twiddle_file=twiddle_file_1024)
+        self.matched_filter = MatchedFilterChain(fft_size=2048, twiddle_file=twiddle_file_2048)
         self.range_decimator = RangeBinDecimator()
         self.doppler = DopplerProcessor(twiddle_file_16=twiddle_file_16)
 
@@ -1327,6 +1381,218 @@ class SignalChain:
             'fir_i_raw': fir_outputs_i,
             'fir_q_raw': fir_outputs_q,
         }
+
+
+# =============================================================================
+# Frame-level chain helpers — restored post-e8b495c golden_reference deletion.
+#
+# These wrap the bit-accurate stage classes above (FFTEngine, RangeBinDecimator,
+# DopplerProcessor) and add the missing stages (MTI, DC notch, CFAR, threshold
+# detection) ported from golden_reference.py @ commit 237e74c~1.  Used by
+# v7.software_fpga (replay-from-raw-IQ in the GUIs).
+#
+# Dimensions track current production (PR-O.6 / PR-F):
+#   FFT_SIZE = 2048   (range FFT N)
+#   NUM_RANGE_BINS = 512 (after RangeBinDecimator 4x)
+#   DOPPLER_CHIRPS = 48 (3 sub-frames x 16 chirps)
+#   DOPPLER_TOTAL_BINS = 48 (3 sub-frames x 16-pt FFT)
+# =============================================================================
+
+import numpy as np  # noqa: E402
+
+FFT_SIZE = 2048
+NUM_RANGE_BINS = RangeBinDecimator.OUTPUT_BINS              # 512
+DOPPLER_CHIRPS = DopplerProcessor.CHIRPS_PER_FRAME           # 48
+DOPPLER_TOTAL_BINS = (DopplerProcessor.NUM_SUBFRAMES
+                      * DopplerProcessor.DOPPLER_FFT_SIZE)   # 48
+
+
+def run_range_fft(iq_i, iq_q, twiddle_file=None):
+    """Per-chirp range FFT (wrapper around FFTEngine).
+
+    N is inferred from input length so legacy 1024-pt callers and
+    production 2048-pt callers both work.
+    """
+    n = len(iq_i)
+    fft = FFTEngine(n=n, twiddle_file=twiddle_file)
+    out_re, out_im = fft.compute(list(iq_i), list(iq_q))
+    return np.array(out_re, dtype=np.int64), np.array(out_im, dtype=np.int64)
+
+
+def run_range_bin_decimator(range_i, range_q, mode=1):
+    """Per-frame range decimator (FFT_SIZE -> NUM_RANGE_BINS).
+
+    mode: 0=center, 1=peak, 2=average, 3=zero (matches RTL register 0x0E).
+    Output length is always RangeBinDecimator.OUTPUT_BINS (512 in production);
+    short inputs are zero-filled past the available source bins.
+    """
+    n_chirps = range_i.shape[0]
+    decim_i = np.zeros((n_chirps, NUM_RANGE_BINS), dtype=np.int64)
+    decim_q = np.zeros((n_chirps, NUM_RANGE_BINS), dtype=np.int64)
+    for c in range(n_chirps):
+        out_re, out_im = RangeBinDecimator.decimate(
+            list(range_i[c]), list(range_q[c]), mode=mode,
+        )
+        decim_i[c, :] = out_re
+        decim_q[c, :] = out_im
+    return decim_i, decim_q
+
+
+def run_mti_canceller(decim_i, decim_q, enable=True):
+    """2-pulse MTI canceller (bit-accurate model of mti_canceller.v).
+
+    First chirp output is muted (no previous data); subsequent chirps:
+    out[c] = decim[c] - decim[c-1], saturated to 16-bit.
+    """
+    if not enable:
+        return decim_i.copy(), decim_q.copy()
+    n_chirps, n_bins = decim_i.shape
+    mti_i = np.zeros_like(decim_i)
+    mti_q = np.zeros_like(decim_q)
+    for c in range(1, n_chirps):
+        for r in range(n_bins):
+            diff_i = int(decim_i[c, r]) - int(decim_i[c - 1, r])
+            diff_q = int(decim_q[c, r]) - int(decim_q[c - 1, r])
+            mti_i[c, r] = saturate(diff_i, 16)
+            mti_q[c, r] = saturate(diff_q, 16)
+    return mti_i, mti_q
+
+
+def run_doppler_fft(mti_i, mti_q, twiddle_file_16=None):
+    """Multi-sub-frame Doppler FFT (wrapper around DopplerProcessor.process_frame).
+
+    Sub-frame count and range-bin count are inferred from input shape so
+    legacy 2-sub-frame (32-chirp) and production 3-sub-frame (48-chirp)
+    callers both work.
+
+    Input  : (n_chirps, n_rbins), 16-bit signed.
+    Output : (n_rbins, n_subframes * 16), 16-bit signed.
+    """
+    n_chirps, n_rbins = mti_i.shape
+    chirps_per_sf = DopplerProcessor.CHIRPS_PER_SUBFRAME  # 16
+    n_subframes = max(1, n_chirps // chirps_per_sf)
+    dp = DopplerProcessor(
+        twiddle_file_16=twiddle_file_16,
+        num_subframes=n_subframes,
+    )
+    dp.RANGE_BINS = n_rbins  # override hardcoded production value
+    chirp_data_i = [list(mti_i[c]) for c in range(n_chirps)]
+    chirp_data_q = [list(mti_q[c]) for c in range(n_chirps)]
+    map_i, map_q = dp.process_frame(chirp_data_i, chirp_data_q)
+    return np.array(map_i, dtype=np.int64), np.array(map_q, dtype=np.int64)
+
+
+def run_dc_notch(doppler_i, doppler_q, width=2):
+    """Per-bin DC notch (bit-accurate model of radar_system_top.v inline filter).
+
+    bin_within_sf = dbin & 0xF;  zero when
+      width != 0 and (bin_within_sf < width or bin_within_sf > 15-width+1).
+    Generalises to any number of sub-frames.
+    """
+    notched_i = doppler_i.copy()
+    notched_q = doppler_q.copy()
+    if width == 0:
+        return notched_i, notched_q
+    n_doppler = doppler_i.shape[1]
+    for dbin in range(n_doppler):
+        bin_within_sf = dbin & 0xF
+        if bin_within_sf < width or bin_within_sf > (15 - width + 1):
+            notched_i[:, dbin] = 0
+            notched_q[:, dbin] = 0
+    return notched_i, notched_q
+
+
+def run_cfar_ca(doppler_i, doppler_q, guard=2, train=8,
+                alpha_q44=0x30, mode='CA'):
+    """CFAR detection — bit-accurate model of cfar_ca.v (CA / GO / SO modes).
+
+    Per Doppler column: |I|+|Q| L1 magnitude, then for each cell take
+    leading + lagging training cells (skipping ``guard`` cells),
+    threshold = (alpha_q44 * noise_sum) >> 4 saturated to 17 bits,
+    detect if magnitude > threshold.
+
+    Returns (detect_flags, magnitudes, thresholds) — each shape
+    (n_range, n_doppler).
+    """
+    n_range, n_doppler = doppler_i.shape
+    ALPHA_FRAC_BITS = 4
+    if train == 0:
+        train = 1
+
+    magnitudes = np.zeros((n_range, n_doppler), dtype=np.int64)
+    for rbin in range(n_range):
+        for dbin in range(n_doppler):
+            i_val = int(doppler_i[rbin, dbin])
+            q_val = int(doppler_q[rbin, dbin])
+            abs_i = (-i_val) & 0xFFFF if i_val < 0 else i_val & 0xFFFF
+            abs_q = (-q_val) & 0xFFFF if q_val < 0 else q_val & 0xFFFF
+            magnitudes[rbin, dbin] = abs_i + abs_q
+
+    detect_flags = np.zeros((n_range, n_doppler), dtype=np.bool_)
+    thresholds = np.zeros((n_range, n_doppler), dtype=np.int64)
+    MAX_MAG = (1 << 17) - 1
+
+    for dbin in range(n_doppler):
+        col = magnitudes[:, dbin]
+        for cut_idx in range(n_range):
+            leading_sum = 0
+            leading_count = 0
+            for t in range(1, train + 1):
+                idx = cut_idx - guard - t
+                if 0 <= idx < n_range:
+                    leading_sum += int(col[idx])
+                    leading_count += 1
+            lagging_sum = 0
+            lagging_count = 0
+            for t in range(1, train + 1):
+                idx = cut_idx + guard + t
+                if 0 <= idx < n_range:
+                    lagging_sum += int(col[idx])
+                    lagging_count += 1
+
+            if mode in ('CA', 'CA-CFAR'):
+                noise_sum = leading_sum + lagging_sum
+            elif mode in ('GO', 'GO-CFAR'):
+                if leading_count > 0 and lagging_count > 0:
+                    if leading_sum * lagging_count > lagging_sum * leading_count:
+                        noise_sum = leading_sum
+                    else:
+                        noise_sum = lagging_sum
+                elif leading_count > 0:
+                    noise_sum = leading_sum
+                else:
+                    noise_sum = lagging_sum
+            elif mode in ('SO', 'SO-CFAR'):
+                if leading_count > 0 and lagging_count > 0:
+                    if leading_sum * lagging_count < lagging_sum * leading_count:
+                        noise_sum = leading_sum
+                    else:
+                        noise_sum = lagging_sum
+                elif leading_count > 0:
+                    noise_sum = leading_sum
+                else:
+                    noise_sum = lagging_sum
+            else:
+                noise_sum = leading_sum + lagging_sum
+
+            threshold_raw = (alpha_q44 * noise_sum) >> ALPHA_FRAC_BITS
+            threshold_val = MAX_MAG if threshold_raw > MAX_MAG else int(threshold_raw)
+            thresholds[cut_idx, dbin] = threshold_val
+            if int(col[cut_idx]) > threshold_val:
+                detect_flags[cut_idx, dbin] = True
+
+    return detect_flags, magnitudes, thresholds
+
+
+def run_detection(doppler_i, doppler_q, threshold=10000):
+    """Threshold detection — |I|+|Q| > threshold.
+
+    Returns (mag, det_indices) where det_indices is an (M, 2) array of
+    [rbin, dbin] cells exceeding the threshold.
+    """
+    mag = np.abs(doppler_i.astype(np.int64)) + np.abs(doppler_q.astype(np.int64))
+    det_indices = np.argwhere(mag > threshold)
+    return mag, det_indices
 
 
 # =============================================================================

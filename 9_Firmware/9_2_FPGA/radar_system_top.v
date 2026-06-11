@@ -1,18 +1,42 @@
 `timescale 1ns / 1ps
 
+`include "radar_params.vh"
+
 /**
  * radar_system_top.v
- * 
+ *
  * Complete Radar System Top Module
  * Integrates:
  * - Radar Transmitter (PLFM chirp generation)
  * - Radar Receiver (ADC interface, DDC, matched filtering, Doppler processing)
  * - USB Data Interface (FT601 USB 3.0 or FT2232H USB 2.0, selected by USB_MODE)
- * 
+ *
  * Clock domains:
  * - clk_100m: System clock (100MHz)
  * - clk_120m_dac: DAC clock (120MHz)
  * - ft601_clk: USB interface clock (100MHz FT601 or 60MHz FT2232H)
+ *
+ * ========================================================================
+ * BUILD MATRIX — USB_MODE × SUPPORT_LONG_RANGE
+ * ========================================================================
+ *   USB_MODE | SUPPORT_LONG_RANGE | Board / Variant
+ *   ---------+--------------------+----------------------------------------
+ *      1     |  undefined         | 50T  + FT2232H — 3 km production
+ *      0     |  defined           | 200T + FT601   — 3 km + 20 km
+ *      0     |  undefined         | 200T + FT601   — 3 km only (compile-tested)
+ *      1     |  defined           | 50T  + FT2232H + LR (rare; allowed)
+ *
+ * Both USB drivers (usb_data_interface.v / usb_data_interface_ft2232h.v)
+ * emit the identical v2 bulk frame protocol (PR-G, 56330 B/frame at the
+ * default 512 range × 48 doppler × 3 sub-frames). Byte-equality is asserted
+ * end-to-end by tb/tb_usb_drivers_parity.v (PR-AD AD.2).
+ *
+ * SUPPORT_LONG_RANGE only widens the upstream pipeline (range_bin_decimator,
+ * doppler_processor BRAM, cfar magnitude memory) from 512 → 4096 range bins;
+ * the USB wire protocol stays at 512 range bins regardless. The driver
+ * builds cleanly under either flag (verified by the FT601 Long-Range
+ * compile-only check in run_regression.sh).
+ * ========================================================================
  *
  * USB_MODE parameter:
  *   0 = FT601 (32-bit, USB 3.0) — 200T premium board
@@ -67,14 +91,21 @@ module radar_system_top (
     input wire [7:0] adc_d_n,            // ADC Data N (LVDS)
     input wire adc_dco_p,                 // Data Clock Output P (400MHz LVDS)
     input wire adc_dco_n,                 // Data Clock Output N (400MHz LVDS)
+    // Audit F-0.1: AD9484 OR (overrange) LVDS pair
+    input wire adc_or_p,
+    input wire adc_or_n,
     output wire adc_pwdn,                  // ADC Power Down
     
     // ========== STM32 CONTROL INTERFACES ==========
     
-    // Chirp/Beam Control (toggle signals from STM32)
-    input wire stm32_new_chirp,
-    input wire stm32_new_elevation,
-    input wire stm32_new_azimuth,
+    // STM32 → FPGA control (PD8/PD11). PD9/PD10 (was stm32_new_elevation /
+    // stm32_new_azimuth) retired in PR-AB.b expanded — see commit 3 for the
+    // XDC + MCU GPIO scrub. stm32_beam_ready (PD8) is the MCU's per-pattern
+    // ready toggle for the beam-ready handshake added in PR-AB.b expanded
+    // commit 5; CDC-sync is owned by chirp_scheduler.v on `clk`. The
+    // handshake itself is gated by opcode 0x1A (host_handshake_enable);
+    // cold-reset default 1'b0 keeps the open-loop legacy cadence in place.
+    input wire stm32_beam_ready,
     input wire stm32_mixers_enable,
     
     // ========== FT601 USB 3.0 INTERFACE ==========
@@ -111,18 +142,16 @@ module radar_system_top (
     output wire ft_siwu,                  // Send Immediate / WakeUp
 
     // ========== STATUS OUTPUTS ==========
-    
-    // Beam position tracking
-    output wire [5:0] current_elevation,
-    output wire [5:0] current_azimuth,
+
+    // Live chirp-index telemetry (TX-side counter sync'd back to clk_100m)
     output wire [5:0] current_chirp,
     output wire new_chirp_frame,
     
     // Doppler processing outputs (for debugging)
     output wire [31:0] dbg_doppler_data,
     output wire dbg_doppler_valid,
-    output wire [4:0] dbg_doppler_bin,
-    output wire [5:0] dbg_range_bin,
+    output wire [`RP_DOPPLER_BIN_WIDTH-1:0] dbg_doppler_bin,
+    output wire [`RP_RANGE_BIN_WIDTH_MAX-1:0] dbg_range_bin,
     
     // System status
     output wire [3:0] system_status,
@@ -130,8 +159,8 @@ module radar_system_top (
     // FPGA→STM32 GPIO outputs (DIG_5..DIG_7 on 50T board)
     // Used by STM32 outer AGC loop to read saturation state without USB polling.
     output wire gpio_dig5,          // DIG_5 (H11→PD13): AGC saturation flag (1=clipping detected)
-    output wire gpio_dig6,          // DIG_6 (G12→PD14): AGC enable flag (mirrors host_agc_enable)
-    output wire gpio_dig7           // DIG_7 (H12→PD15): reserved (tied low)
+    output wire gpio_dig6,          // DIG_6 (G12→PD14): stretched chirp_scheduler frame_pulse (~100 ns) for STM32 dwell sync
+    output wire gpio_dig7           // DIG_7 (H12→PD15): control-fault OR (F-6.4 watchdog | F-1.2 CDC overrun)
 );
 
 // ============================================================================
@@ -166,24 +195,39 @@ wire tx_chirp_valid;
 wire tx_chirp_done;
 wire tx_new_chirp_frame;        // In clk_120m_dac domain
 wire tx_new_chirp_frame_sync;   // Synchronized to clk_100m domain
-wire [5:0] tx_current_elevation;
-wire [5:0] tx_current_azimuth;
 wire [5:0] tx_current_chirp;       // In clk_120m_dac domain
 wire [5:0] tx_current_chirp_sync;  // Synchronized to clk_100m domain
 wire tx_current_chirp_sync_valid;
 
+// PR-E: scheduler outputs from receiver_final, in clk_100m domain.
+// Routed directly into radar_transmitter, which owns the 100→120 CDC.
+wire [1:0] sched_wave_sel;
+wire       sched_chirp_pulse;
+wire       sched_frame_pulse;
+
 // Receiver internal signals
 wire [31:0] rx_doppler_output;
 wire rx_doppler_valid;
-wire [4:0] rx_doppler_bin;
-wire [5:0] rx_range_bin;
+wire [`RP_DOPPLER_BIN_WIDTH-1:0] rx_doppler_bin;
+wire [`RP_RANGE_BIN_WIDTH_MAX-1:0] rx_range_bin;
 wire [31:0] rx_range_profile;
 wire rx_range_valid;
+wire [15:0] rx_range_profile_decimated;
+wire rx_range_profile_decimated_valid;
 wire [15:0] rx_doppler_real;
 wire [15:0] rx_doppler_imag;
 wire rx_doppler_data_valid;
 reg rx_detect_flag;       // Threshold detection result (was rx_cfar_detection)
 reg rx_detect_valid;      // Detection valid pulse (was rx_cfar_valid)
+// PR-G: 2-bit class register (registered alongside detect_flag for the same
+// CDC-clean handoff to usb_data_interface_ft2232h). Encoding per RP_DETECT_*.
+reg [`RP_DETECT_CLASS_WIDTH-1:0] rx_detect_class;
+// PR-Z A6 fix (Bug A): cfar emits per-cell coordinates during ST_CFAR_CMP via
+// detect_range/detect_doppler. Register them in lockstep with rx_detect_valid
+// so the USB RMW write address tracks cfar's own bin counter, not doppler's
+// stale (511, 47) tail-state.
+reg [`RP_RANGE_BIN_WIDTH_MAX-1:0] rx_detect_range;
+reg [`RP_DOPPLER_BIN_WIDTH-1:0]   rx_detect_doppler;
 
 // Frame-complete signal from Doppler processor (for CFAR)
 wire rx_frame_complete;
@@ -198,14 +242,53 @@ wire [7:0]  rx_agc_saturation_count;
 wire [7:0]  rx_agc_peak_magnitude;
 wire [3:0]  rx_agc_current_gain;
 
+// DDC overflow diagnostics (audit F-6.1) — plumbed out of receiver so the
+// DDC mixer_saturation / filter_overflow ports are no longer deleted at
+// the boundary. Aggregated into gpio_dig5 alongside AGC saturation.
+wire        rx_ddc_overflow_any;
+wire [2:0]  rx_ddc_saturation_count;
+// MTI saturation count (audit F-6.3). OR'd into gpio_dig5 for MCU visibility.
+wire [7:0]  rx_mti_saturation_count;
+// Range-bin decimator watchdog (audit F-6.4). 1-cycle pulse from
+// range_bin_decimator (~10 ns @ 100 MHz). Drives gpio_dig7 directly so
+// the MCU can see the raw fault edge.
+wire        rx_range_decim_watchdog;
+// PR-AB.b Step 1: sticky latch over the watchdog pulse so a slow host
+// status poll never misses the event. The 100 MHz → ft_clk synchronizer
+// inside usb_data_interface_ft2232h cannot reliably capture a 10 ns
+// pulse, so we register the level here in the source (clk) domain and
+// feed the level — not the pulse — into status_words[5][5]. Cleared
+// only by reset_n: the FPGA exposes no host-driven clear opcode today.
+// See project_aeris10_clear_monitors_opcode_future.md for the bundled-PR
+// shape that would activate a host clear here and across the DDC + AD9484
+// overrange stickies in radar_receiver_final.v.
+reg         rx_range_decim_watchdog_sticky;
+always @(posedge clk_100m_buf or negedge sys_reset_n) begin
+    if (!sys_reset_n)
+        rx_range_decim_watchdog_sticky <= 1'b0;
+    else if (rx_range_decim_watchdog)
+        rx_range_decim_watchdog_sticky <= 1'b1;
+end
+// CIC→FIR CDC overrun sticky (audit F-1.2). High = at least one baseband
+// sample has been silently dropped between the 400 MHz CIC and 100 MHz FIR.
+// Already sticky in source (ddc_400m.v:697-702), no extra latch needed.
+wire        rx_ddc_cic_fir_overrun;
+// PR-AB.b expanded commit 5: sticky from chirp_scheduler. High = at least one
+// frame fired without an MCU PD8 ack within the ~80 ms watchdog. Packed into
+// status_words[4][1] so the host can spot patterns falling behind. Sticky is
+// owned by the scheduler (clk_100m source domain); CDC across to ft_clk is
+// done inside usb_data_interface_ft2232h alongside the other status stickies.
+wire        rx_beam_handshake_watchdog;
+
 // Data packing for USB
 wire [31:0] usb_range_profile;
 wire usb_range_valid;
 wire [15:0] usb_doppler_real;
 wire [15:0] usb_doppler_imag;
 wire usb_doppler_valid;
-wire usb_detect_flag;     // (was usb_cfar_detection)
+wire usb_detect_flag;     // (was usb_cfar_detection) — FT601 legacy 1-bit path
 wire usb_detect_valid;    // (was usb_cfar_valid)
+wire [`RP_DETECT_CLASS_WIDTH-1:0] usb_detect_class;  // PR-G: 2-bit class for FT2232H bulk frame v2
 
 // System status
 reg [3:0] status_reg;
@@ -220,10 +303,8 @@ wire [15:0] usb_cmd_value;
 
 // USB command decode registers (clk_100m domain, driven by CDC block below)
 // Declared here (before rx_inst) so Icarus Verilog can resolve forward refs.
-reg [1:0]  host_radar_mode;
-reg        host_trigger_pulse;
 reg [15:0] host_detect_threshold;  // (was host_cfar_threshold)
-reg [2:0]  host_stream_control;
+reg [5:0]  host_stream_control;
 
 // Fix 3: Digital gain control register
 // [3]=direction: 0=amplify, 1=attenuate. [2:0]=shift amount 0..7.
@@ -231,38 +312,46 @@ reg [2:0]  host_stream_control;
 reg [3:0]  host_gain_shift;
 
 // Gap 2: Host-configurable chirp timing registers
-// These override the compile-time defaults in radar_mode_controller when
-// written via USB command. Defaults match the parameter values in
-// radar_mode_controller.v so behavior is unchanged until the host writes them.
+// chirp_scheduler (chirp-v2 PR-D) consumes these directly — no parameter
+// overrides. Defaults match the legacy values so behavior is unchanged
+// until the host writes them. PR-G adds the v2 medium/track/subframe regs.
 reg [15:0] host_long_chirp_cycles;    // Opcode 0x10 (default 3000)
 reg [15:0] host_long_listen_cycles;   // Opcode 0x11 (default 13700)
 reg [15:0] host_guard_cycles;         // Opcode 0x12 (default 17540)
-reg [15:0] host_short_chirp_cycles;   // Opcode 0x13 (default 50)
-reg [15:0] host_short_listen_cycles;  // Opcode 0x14 (default 17450)
-reg [5:0]  host_chirps_per_elev;      // Opcode 0x15 (default 32)
+reg [15:0] host_short_chirp_cycles;   // Opcode 0x13 (default 100, V2)
+reg [15:0] host_short_listen_cycles;  // Opcode 0x14 (default 17400, V2)
+reg [15:0] host_medium_chirp_cycles;  // Opcode 0x17 (default 500, PR-G G2)
+reg [15:0] host_medium_listen_cycles; // Opcode 0x18 (default 15600, PR-Q staggered PRI)
+reg [5:0]  host_chirps_per_elev;      // Opcode 0x15 (default 48 = RP_CHIRPS_PER_FRAME, PR-F)
+// PR-U / M-8: per-sub-frame enable mask routed end-to-end so the host knows
+// which sub-frames the chirp_scheduler emitted for a given frame. Bit 0 SHORT,
+// bit 1 MEDIUM, bit 2 LONG. Default 3'b111 keeps the production 3-PRI ladder.
+// Mirrored into v2 frame byte 2 bits[5:3] (usb_data_interface_ft2232h.v).
+reg [2:0]  host_subframe_enable;      // Opcode 0x19 (default RP_DEF_SUBFRAME_ENABLE = 3'b111)
+// PR-AB.b expanded commit 5: opcode 0x1A enables the beam-ready handshake
+// inside chirp_scheduler. Cold-reset default = 1'b0 (legacy open-loop
+// cadence) so existing TBs and any production deployment without the MCU
+// PD8 toggle wired up keep their old behavior. Host (GUI) writes 1 once
+// the MCU has been verified to be toggling PD8 each beam pattern.
+reg        host_handshake_enable;
 reg        host_status_request;       // Opcode 0xFF (self-clearing pulse)
 
 // Fix 4: Doppler/chirps mismatch protection
 // DOPPLER_FRAME_CHIRPS is the fixed chirp count expected by the staggered-PRI
-// Doppler path (16 long + 16 short). If host sets chirps_per_elev to a
-// different value, Doppler accumulation is corrupted. Clamp at command decode
-// and flag the mismatch so the host knows.
-localparam DOPPLER_FRAME_CHIRPS = 32; // Total chirps per Doppler frame
+// Doppler path: 48 chirps split as 16 SHORT (175 µs PRI) + 16 MEDIUM (161 µs
+// PRI, PR-Q) + 16 LONG (167 µs PRI). Three distinct coprime PRIs let the
+// host run 3-PRI CRT to unfold Doppler aliases (C-5 / PR-Q). If host sets
+// chirps_per_elev to a different value, Doppler accumulation is corrupted.
+// Clamp at command decode and flag the mismatch so the host knows.
+localparam DOPPLER_FRAME_CHIRPS = `RP_CHIRPS_PER_FRAME; // 48 (PR-F); was 32
 reg        chirps_mismatch_error;     // Set if host tried to set chirps != FFT size
-
-// Fix 7: Range-mode register (opcode 0x20)
-// Future-proofing for 3km/10km antenna switching.
-//   2'b00 = Auto (default — system selects based on scene)
-//   2'b01 = Short-range (3km)
-//   2'b10 = Long-range (10km)
-//   2'b11 = Reserved
-// Currently a configuration store only — antenna/timing switching TBD.
-reg [1:0]  host_range_mode;
 
 // CFAR configuration registers (host-configurable via USB)
 reg [3:0]  host_cfar_guard;       // Opcode 0x21: guard cells per side (0..8)
 reg [4:0]  host_cfar_train;       // Opcode 0x22: training cells per side (1..16)
 reg [7:0]  host_cfar_alpha;       // Opcode 0x23: threshold multiplier (Q4.4)
+reg [7:0]  host_cfar_alpha_soft;  // PR-F: soft / candidate-tier multiplier (Q4.4).
+                                  // USB opcode mapping deferred to PR-G (planned 0x28).
 reg [1:0]  host_cfar_mode;        // Opcode 0x24: 00=CA, 01=GO, 10=SO
 reg        host_cfar_enable;      // Opcode 0x25: 1=CFAR, 0=simple threshold
 
@@ -276,6 +365,28 @@ reg [7:0]  host_agc_target;       // Opcode 0x29: target peak magnitude (default
 reg [3:0]  host_agc_attack;       // Opcode 0x2A: gain-down step on clipping (default 1)
 reg [3:0]  host_agc_decay;        // Opcode 0x2B: gain-up step when weak (default 1)
 reg [3:0]  host_agc_holdoff;      // Opcode 0x2C: frames to wait before gain-up (default 4)
+
+// AUDIT-C3: ADC format register (opcode 0x33). Selects DDC sign-conversion
+// to match the AD9484 SCLK/DFS strap (jumper SJ1 on Main Board).
+//   2'b00 = offset-binary (default; matches SJ1 pins 1-2 bridged)
+//   2'b01 = two's-complement (SJ1 pins 2-3 bridged)
+//   2'b1x = reserved (treated as offset-binary)
+// CSB is hard-tied HIGH on the production Main Board so SPI cannot reconfigure
+// the AD9484 — see RADAR_Main_Board.sch:46719. This register is the host's
+// only path to align RTL with the physical strap without a board rework.
+// AUDIT-S25 (opcode 0x32): AD9484 power-down control.
+//   1'b0 = ADC powered up (default; matches the historical hard-tied state)
+//   1'b1 = ADC PWDN asserted (active-high per AD9484 datasheet section
+//          "Power-Down (PWDN)"; FPGA pin drives the AD9484 PWDN net via
+//          the R36/R37 divider on the Main Board).
+// Lets the MCU pulse PWDN during recovery without dropping main power.
+// AUDIT-C13 noted that the AD9484's CSB is hard-tied HIGH on the production
+// board (no SPI access), so PWDN is the ONLY in-system reset path for the
+// ADC. PWDN is a stable single-bit level driven from this clk_100m register
+// straight to the I/O pad; no CDC needed (asynchronous w.r.t. ADC, which
+// re-acquires its DLL on PWDN deassert).
+reg        host_adc_pwdn;
+reg [1:0]  host_adc_format;
 
 // Board bring-up self-test registers (opcode 0x30 trigger, 0x31 readback)
 reg        host_self_test_trigger;  // Opcode 0x30: self-clearing pulse
@@ -448,12 +559,14 @@ radar_transmitter tx_inst (
     .rx_mixer_en(rx_mixer_en),
     .tx_mixer_en(tx_mixer_en),
     
-    // STM32 Control Interface
-    .stm32_new_chirp(stm32_new_chirp),
-    .stm32_new_elevation(stm32_new_elevation),
-    .stm32_new_azimuth(stm32_new_azimuth),
+    // Scheduler bridge (chirp-v2 PR-E): clk_100m signals from receiver_final
+    .sched_wave_sel(sched_wave_sel),
+    .sched_chirp_pulse(sched_chirp_pulse),
+    .sched_frame_pulse(sched_frame_pulse),
+
+    // STM32 master enable (mixers_enable)
     .stm32_mixers_enable(stm32_mixers_enable),
-    
+
     // RF Switch Control
     .fpga_rf_switch(fpga_rf_switch),
     
@@ -488,9 +601,7 @@ radar_transmitter tx_inst (
     .stm32_cs_adar3_1v8(stm32_cs_adar3_1v8),
     .stm32_cs_adar4_1v8(stm32_cs_adar4_1v8),
     
-    // Beam Position Tracking
-    .current_elevation(tx_current_elevation),
-    .current_azimuth(tx_current_azimuth),
+    // Live chirp-index telemetry
     .current_chirp(tx_current_chirp),
     .new_chirp_frame(tx_new_chirp_frame)
 );
@@ -513,6 +624,8 @@ radar_receiver_final rx_inst (
     .adc_d_n(adc_d_n),
     .adc_dco_p(adc_dco_p),
     .adc_dco_n(adc_dco_n),
+    .adc_or_p(adc_or_p),
+    .adc_or_n(adc_or_n),
     .adc_pwdn(adc_pwdn),
     
     // Doppler Outputs
@@ -521,21 +634,26 @@ radar_receiver_final rx_inst (
     .doppler_bin(rx_doppler_bin),
     .range_bin(rx_range_bin),
     
-    // Matched filter range profile (for USB)
+    // Range-profile outputs
     .range_profile_i_out(rx_range_profile[15:0]),
     .range_profile_q_out(rx_range_profile[31:16]),
     .range_profile_valid_out(rx_range_valid),
+    .decimated_range_mag_out(rx_range_profile_decimated),
+    .decimated_range_valid_out(rx_range_profile_decimated_valid),
     
-    // Host command inputs (Gap 4: USB Read Path)
-    .host_mode(host_radar_mode),
-    .host_trigger(host_trigger_pulse),
     // Gap 2: Host-configurable chirp timing
     .host_long_chirp_cycles(host_long_chirp_cycles),
     .host_long_listen_cycles(host_long_listen_cycles),
     .host_guard_cycles(host_guard_cycles),
     .host_short_chirp_cycles(host_short_chirp_cycles),
     .host_short_listen_cycles(host_short_listen_cycles),
+    // PR-G G2: MEDIUM ladder timings (was hardcoded to RP_DEF_MEDIUM_*)
+    .host_medium_chirp_cycles(host_medium_chirp_cycles),
+    .host_medium_listen_cycles(host_medium_listen_cycles),
     .host_chirps_per_elev(host_chirps_per_elev),
+    // PR-U / M-8: sub-frame enable mask, was tied to RP_DEF_SUBFRAME_ENABLE
+    // inside radar_receiver_final at the chirp_scheduler instance.
+    .host_subframe_enable(host_subframe_enable),
     // Fix 3: digital gain control
     .host_gain_shift(host_gain_shift),
     // AGC configuration (opcodes 0x28-0x2C)
@@ -544,17 +662,25 @@ radar_receiver_final rx_inst (
     .host_agc_attack(host_agc_attack),
     .host_agc_decay(host_agc_decay),
     .host_agc_holdoff(host_agc_holdoff),
-    // STM32 toggle signals for RX mode controller (mode 00 pass-through).
-    // These are the raw GPIO inputs — the RX mode controller's edge detectors
-    // (inside radar_mode_controller) handle debouncing/edge detection.
-    .stm32_new_chirp_rx(stm32_new_chirp),
-    .stm32_new_elevation_rx(stm32_new_elevation),
-    .stm32_new_azimuth_rx(stm32_new_azimuth),
+    // PR-E: master enable for the scheduler (CDC-sync'd to clk_100m above)
+    .mixers_enable_100m(stm32_mixers_enable_100m),
+    // PR-AB.b expanded commit 5: beam-ready handshake plumbing. stm32_beam_ready
+    // is the raw MCU PD8 GPIO (sync'd inside chirp_scheduler on `clk`).
+    // host_handshake_enable is the opcode-0x1A register, sampled on clk_100m
+    // (quasi-static, no extra CDC). beam_handshake_watchdog_fired is sticky in
+    // the source domain and packed into status_words[4][1] downstream.
+    .stm32_beam_ready_async(stm32_beam_ready),
+    .host_handshake_enable(host_handshake_enable),
+    .beam_handshake_watchdog_fired(rx_beam_handshake_watchdog),
     // CFAR: Doppler frame-complete pulse
     .doppler_frame_done_out(rx_frame_complete),
     // Ground clutter removal
     .host_mti_enable(host_mti_enable),
     .host_dc_notch_width(host_dc_notch_width),
+    // AUDIT-C3: ADC format select (opcode 0x33) -> DDC sign-conversion
+    .host_adc_format(host_adc_format),
+    // AUDIT-S25: ADC power-down control (opcode 0x32) -> AD9484 PWDN pin
+    .host_adc_pwdn(host_adc_pwdn),
     // ADC debug tap (for self-test / bring-up)
     .dbg_adc_i(rx_dbg_adc_i),
     .dbg_adc_q(rx_dbg_adc_q),
@@ -562,7 +688,19 @@ radar_receiver_final rx_inst (
     // AGC status outputs
     .agc_saturation_count(rx_agc_saturation_count),
     .agc_peak_magnitude(rx_agc_peak_magnitude),
-    .agc_current_gain(rx_agc_current_gain)
+    .agc_current_gain(rx_agc_current_gain),
+    // DDC overflow diagnostics (audit F-6.1)
+    .ddc_overflow_any(rx_ddc_overflow_any),
+    .ddc_saturation_count(rx_ddc_saturation_count),
+    // MTI saturation count (audit F-6.3)
+    .mti_saturation_count_out(rx_mti_saturation_count),
+    // Range-bin decimator watchdog (audit F-6.4)
+    .range_decim_watchdog(rx_range_decim_watchdog),
+    .ddc_cic_fir_overrun(rx_ddc_cic_fir_overrun),
+    // PR-E: scheduler outputs forwarded to TX-side CDC bridge (clk_100m).
+    .sched_wave_sel_out(sched_wave_sel),
+    .sched_chirp_pulse_out(sched_chirp_pulse),
+    .sched_frame_pulse_out(sched_frame_pulse)
 );
 
 // ============================================================================
@@ -578,27 +716,33 @@ assign rx_doppler_data_valid = rx_doppler_valid;
 // ============================================================================
 // DC NOTCH FILTER (post-Doppler-FFT, pre-CFAR)
 // ============================================================================
-// Zeros out Doppler bins within ±host_dc_notch_width of DC for BOTH
-// sub-frames in the dual 16-pt FFT architecture.
-// doppler_bin[4:0] = {sub_frame, bin[3:0]}:
-//   Sub-frame 0: bins 0-15,  DC = bin 0,  wrap = bin 15
+// Zeros out Doppler bins within ±host_dc_notch_width of DC for ALL
+// 16-pt sub-frames in the chirp-v2 architecture (3 sub-frames in production).
+// doppler_bin[5:0] = {sub_frame[1:0], bin[3:0]}:
+//   Sub-frame 0: bins  0-15, DC = bin  0, wrap = bin 15
 //   Sub-frame 1: bins 16-31, DC = bin 16, wrap = bin 31
-// notch_width=1 → zero bins {0,16}. notch_width=2 → zero bins
-// {0,1,15,16,17,31}. etc.
-// When host_dc_notch_width=0: pass-through (no zeroing).
+//   Sub-frame 2: bins 32-47, DC = bin 32, wrap = bin 47
+// The DC test ignores the sub-frame field and gates on the 4-bit per-FFT bin.
 
 wire dc_notch_active;
-wire [4:0] dop_bin_unsigned = rx_doppler_bin;
+wire [`RP_DOPPLER_BIN_WIDTH-1:0] dop_bin_unsigned = rx_doppler_bin;
 wire [3:0] bin_within_sf = dop_bin_unsigned[3:0];
+// Audit S-1: ±W around DC in a 16-bin FFT covers bins {0..W, 16-W..15}
+// (2W+1 total, bin 8 the only one excluded at W=7). The previous form
+// `< W || > 15-W+1` missed both boundaries: at W=1 it notched only {0}
+// (skipping 1 and 15); at W=7 it missed 7 and 9. Inclusive comparators
+// against the 5-bit limits hit the intended set for all W ∈ {1..7}.
+wire [4:0] notch_lo = {2'b00, host_dc_notch_width};                // 0..7
+wire [4:0] notch_hi = 5'd16 - notch_lo;                            // 9..16
 assign dc_notch_active = (host_dc_notch_width != 3'd0) &&
-                          (bin_within_sf < {1'b0, host_dc_notch_width} ||
-                           bin_within_sf > (4'd15 - {1'b0, host_dc_notch_width} + 4'd1));
+                          ({1'b0, bin_within_sf} <= notch_lo ||
+                           {1'b0, bin_within_sf} >= notch_hi);
 
 // Notched Doppler data: zero I/Q when in notch zone, pass through otherwise
 wire [31:0] notched_doppler_data  = dc_notch_active ? 32'd0 : rx_doppler_output;
 wire        notched_doppler_valid = rx_doppler_valid;
-wire [4:0]  notched_doppler_bin   = rx_doppler_bin;
-wire [5:0]  notched_range_bin     = rx_range_bin;
+wire [`RP_DOPPLER_BIN_WIDTH-1:0]  notched_doppler_bin = rx_doppler_bin;
+wire [`RP_RANGE_BIN_WIDTH_MAX-1:0]  notched_range_bin = rx_range_bin;
 
 // ============================================================================
 // CFAR DETECTOR (replaces simple threshold detector)
@@ -609,13 +753,18 @@ wire [5:0]  notched_range_bin     = rx_range_bin;
 
 wire cfar_detect_flag;
 wire cfar_detect_valid;
-wire [5:0]  cfar_detect_range;
-wire [4:0]  cfar_detect_doppler;
+wire [`RP_RANGE_BIN_WIDTH_MAX-1:0]  cfar_detect_range;
+wire [`RP_DOPPLER_BIN_WIDTH-1:0]    cfar_detect_doppler;
 wire [16:0] cfar_detect_magnitude;
 wire [16:0] cfar_detect_threshold;
 wire [15:0] cfar_detect_count;
 wire        cfar_busy_w;
 wire [7:0]  cfar_status_w;
+// PR-G: 2-class adaptive detection now wired through to the USB bulk frame
+// (detect_class per cell) and status packet (count_cand + threshold_soft).
+wire [`RP_DETECT_CLASS_WIDTH-1:0] cfar_detect_class;        // PR-G: NONE/CAND/CONFIRM
+wire [16:0]                       cfar_detect_threshold_soft; // PR-G: soft (candidate) threshold
+wire [15:0]                       cfar_detect_count_cand;     // PR-G: per-frame candidate count
 
 cfar_ca cfar_inst (
     .clk(clk_100m_buf),
@@ -632,20 +781,24 @@ cfar_ca cfar_inst (
     .cfg_guard_cells(host_cfar_guard),
     .cfg_train_cells(host_cfar_train),
     .cfg_alpha(host_cfar_alpha),
+    .cfg_alpha_soft(host_cfar_alpha_soft),
     .cfg_cfar_mode(host_cfar_mode),
     .cfg_cfar_enable(host_cfar_enable),
     .cfg_simple_threshold(host_detect_threshold),
 
     // Detection outputs
     .detect_flag(cfar_detect_flag),
+    .detect_class(cfar_detect_class),                       // PR-G: 2-bit dense to USB bulk frame
     .detect_valid(cfar_detect_valid),
     .detect_range(cfar_detect_range),
     .detect_doppler(cfar_detect_doppler),
     .detect_magnitude(cfar_detect_magnitude),
     .detect_threshold(cfar_detect_threshold),
+    .detect_threshold_soft(cfar_detect_threshold_soft),     // PR-G: status_words[6][15:0]
 
     // Status
     .detect_count(cfar_detect_count),
+    .detect_count_cand(cfar_detect_count_cand),             // PR-G: status_words[6][31:16]
     .cfar_busy(cfar_busy_w),
     .cfar_status(cfar_status_w)
 );
@@ -654,11 +807,17 @@ cfar_ca cfar_inst (
 // (rx_detect_flag/valid are regs — drive them from CFAR combinationally)
 always @(posedge clk_100m_buf or negedge sys_reset_n) begin
     if (!sys_reset_n) begin
-        rx_detect_flag  <= 1'b0;
-        rx_detect_valid <= 1'b0;
+        rx_detect_flag    <= 1'b0;
+        rx_detect_valid   <= 1'b0;
+        rx_detect_class   <= `RP_DETECT_NONE;
+        rx_detect_range   <= {`RP_RANGE_BIN_WIDTH_MAX{1'b0}};
+        rx_detect_doppler <= {`RP_DOPPLER_BIN_WIDTH{1'b0}};
     end else begin
-        rx_detect_flag  <= cfar_detect_flag;
-        rx_detect_valid <= cfar_detect_valid;
+        rx_detect_flag    <= cfar_detect_flag;
+        rx_detect_valid   <= cfar_detect_valid;
+        rx_detect_class   <= cfar_detect_class;
+        rx_detect_range   <= cfar_detect_range;
+        rx_detect_doppler <= cfar_detect_doppler;
     end
 end
 
@@ -700,9 +859,10 @@ end
 // DATA PACKING FOR USB
 // ============================================================================
 
-// Range profile from matched filter output (wired through radar_receiver_final)
-assign usb_range_profile = rx_range_profile;
-assign usb_range_valid = rx_range_valid;
+// USB range profile must match the advertised 512-bin frame payload, so source it
+// from the decimated range stream that feeds Doppler rather than raw MF samples.
+assign usb_range_profile = {16'd0, rx_range_profile_decimated};
+assign usb_range_valid = rx_range_profile_decimated_valid;
 
 assign usb_doppler_real = rx_doppler_real;
 assign usb_doppler_imag = rx_doppler_imag;
@@ -710,6 +870,7 @@ assign usb_doppler_valid = rx_doppler_valid;
 
 assign usb_detect_flag  = rx_detect_flag;
 assign usb_detect_valid = rx_detect_valid;
+assign usb_detect_class = rx_detect_class;  // PR-G: 2-bit class to FT2232H
 
 // ============================================================================
 // USB DATA INTERFACE INSTANTIATION (parametric: FT601 or FT2232H)
@@ -718,20 +879,33 @@ assign usb_detect_valid = rx_detect_valid;
 generate
 if (USB_MODE == 0) begin : gen_ft601
     // ---- FT601 USB 3.0 (32-bit, 200T premium board) ----
+    // PR-AD: brought to v2 bulk parity with FT2232H driver. All status inputs
+    // mirror the FT2232H instantiation below so the host sees the same
+    // protocol regardless of board variant.
     usb_data_interface usb_inst (
         .clk(clk_100m_buf),
         .reset_n(sys_reset_n),
         .ft601_reset_n(sys_reset_ft601_n),
-        
+
         // Radar data inputs
         .range_profile(usb_range_profile),
         .range_valid(usb_range_valid),
         .doppler_real(usb_doppler_real),
         .doppler_imag(usb_doppler_imag),
         .doppler_valid(usb_doppler_valid),
-        .cfar_detection(usb_detect_flag),
+        .cfar_detect_class(usb_detect_class),  // PR-G: 2-bit class (PR-AD)
         .cfar_valid(usb_detect_valid),
-        
+
+        // PR-AD bulk frame protocol inputs - same mux as FT2232H instance.
+        // RMW samples {range_bin_in, doppler_bin_in} when cfar_valid is high;
+        // mux cfar coords during CMP so the write address tracks cfar
+        // (not doppler's stale 511/47 idle state). Doppler-magnitude write
+        // path is gated on doppler_valid; rx_detect_valid is mutually
+        // exclusive with doppler_valid so the mux is safe in both cases.
+        .range_bin_in(rx_detect_valid ? rx_detect_range   : notched_range_bin),
+        .doppler_bin_in(rx_detect_valid ? rx_detect_doppler : notched_doppler_bin),
+        .frame_complete(rx_frame_complete),
+
         // FT601 Interface
         .ft601_data(ft601_data),
         .ft601_be(ft601_be),
@@ -747,7 +921,7 @@ if (USB_MODE == 0) begin : gen_ft601
         .ft601_swb(ft601_swb),
         .ft601_clk_out(ft601_clk_out),
         .ft601_clk_in(ft601_clk_buf),
-        
+
         // Host command outputs
         .cmd_data(usb_cmd_data),
         .cmd_valid(usb_cmd_valid),
@@ -758,18 +932,24 @@ if (USB_MODE == 0) begin : gen_ft601
         // Stream control
         .stream_control(host_stream_control),
 
+        // PR-U / M-8: per-frame snapshot of host_subframe_enable echoed in
+        // v2 frame byte 2 bits[5:3] (PR-AD parity).
+        .subframe_enable(host_subframe_enable),
+
         // Status readback inputs
         .status_request(host_status_request),
         .status_cfar_threshold(host_detect_threshold),
         .status_stream_ctrl(host_stream_control),
-        .status_radar_mode(host_radar_mode),
         .status_long_chirp(host_long_chirp_cycles),
         .status_long_listen(host_long_listen_cycles),
         .status_guard(host_guard_cycles),
         .status_short_chirp(host_short_chirp_cycles),
         .status_short_listen(host_short_listen_cycles),
+        // M-5: MEDIUM PRI readback in status_words[7] (PR-AD parity)
+        .status_medium_chirp(host_medium_chirp_cycles),
+        .status_medium_listen(host_medium_listen_cycles),
         .status_chirps_per_elev(host_chirps_per_elev),
-        .status_range_mode(host_range_mode),
+        .status_chirps_mismatch(chirps_mismatch_error),
 
         // Self-test status readback
         .status_self_test_flags(self_test_flags_latched),
@@ -780,7 +960,19 @@ if (USB_MODE == 0) begin : gen_ft601
         .status_agc_current_gain(rx_agc_current_gain),
         .status_agc_peak_magnitude(rx_agc_peak_magnitude),
         .status_agc_saturation_count(rx_agc_saturation_count),
-        .status_agc_enable(host_agc_enable)
+        .status_agc_enable(host_agc_enable),
+
+        // AUDIT-S10: control-fault flags exposed in status_words[5][6:5].
+        .status_range_decim_watchdog(rx_range_decim_watchdog_sticky),
+        .status_ddc_cic_fir_overrun(rx_ddc_cic_fir_overrun),
+
+        // PR-AB.b expanded commit 5: beam-ready handshake watchdog sticky.
+        .status_beam_handshake_watchdog(rx_beam_handshake_watchdog),
+
+        // PR-G: 2-tier CFAR telemetry in status_words[6] (PR-AD parity).
+        .status_cfar_alpha_soft(host_cfar_alpha_soft),
+        .status_detect_threshold_soft(cfar_detect_threshold_soft),
+        .status_detect_count_cand(cfar_detect_count_cand)
     );
 
     // FT2232H ports unused in FT601 mode — tie off
@@ -802,8 +994,20 @@ end else begin : gen_ft2232h
         .doppler_real(usb_doppler_real),
         .doppler_imag(usb_doppler_imag),
         .doppler_valid(usb_doppler_valid),
-        .cfar_detection(usb_detect_flag),
+        .cfar_detect_class(usb_detect_class),  // PR-G: 2-bit class (was 1-bit cfar_detection)
         .cfar_valid(usb_detect_valid),
+
+        // Bulk frame protocol inputs
+        // PR-Z A6 (Bug A) fix: usb's RMW samples {range_bin_in, doppler_bin_in}
+        // when cfar_valid is high. cfar emits per-cell coords during CMP via
+        // rx_detect_range/doppler — mux them in alongside rx_detect_valid so the
+        // RMW write address tracks cfar (not doppler's stale 511/47 idle state).
+        // Doppler-magnitude write path uses the same inputs but is gated on
+        // doppler_valid; rx_detect_valid is mutually exclusive with doppler_valid
+        // (BUFFER vs CMP phases) so the mux is safe in both cases.
+        .range_bin_in(rx_detect_valid ? rx_detect_range   : notched_range_bin),
+        .doppler_bin_in(rx_detect_valid ? rx_detect_doppler : notched_doppler_bin),
+        .frame_complete(rx_frame_complete),
 
         // FT2232H Interface
         .ft_data(ft_data),
@@ -825,18 +1029,25 @@ end else begin : gen_ft2232h
         // Stream control
         .stream_control(host_stream_control),
 
+        // PR-U / M-8: per-frame snapshot of host_subframe_enable echoed in
+        // v2 frame byte 2 bits[5:3]. Lets the host detect when an operator
+        // disabled a sub-frame and downgrade CRT confidence accordingly.
+        .subframe_enable(host_subframe_enable),
+
         // Status readback inputs
         .status_request(host_status_request),
         .status_cfar_threshold(host_detect_threshold),
         .status_stream_ctrl(host_stream_control),
-        .status_radar_mode(host_radar_mode),
         .status_long_chirp(host_long_chirp_cycles),
         .status_long_listen(host_long_listen_cycles),
         .status_guard(host_guard_cycles),
         .status_short_chirp(host_short_chirp_cycles),
         .status_short_listen(host_short_listen_cycles),
+        // M-5: MEDIUM PRI readback in status_words[7]
+        .status_medium_chirp(host_medium_chirp_cycles),
+        .status_medium_listen(host_medium_listen_cycles),
         .status_chirps_per_elev(host_chirps_per_elev),
-        .status_range_mode(host_range_mode),
+        .status_chirps_mismatch(chirps_mismatch_error),
 
         // Self-test status readback
         .status_self_test_flags(self_test_flags_latched),
@@ -847,7 +1058,28 @@ end else begin : gen_ft2232h
         .status_agc_current_gain(rx_agc_current_gain),
         .status_agc_peak_magnitude(rx_agc_peak_magnitude),
         .status_agc_saturation_count(rx_agc_saturation_count),
-        .status_agc_enable(host_agc_enable)
+        .status_agc_enable(host_agc_enable),
+
+        // AUDIT-S10: control-fault flags exposed in status_words[5][6:5]
+        // for host-side observability (paired with gpio_dig7 split).
+        // PR-AB.b Step 1: feed the sticky version of the F-6.4 watchdog
+        // (level signal) so the ft_clk synchronizer cannot miss a 10 ns
+        // source-domain pulse. F-1.2 overrun is already sticky in source.
+        .status_range_decim_watchdog(rx_range_decim_watchdog_sticky),
+        .status_ddc_cic_fir_overrun(rx_ddc_cic_fir_overrun),
+
+        // PR-G: 2-tier CFAR telemetry (status_words[6])
+        .status_cfar_alpha_soft(host_cfar_alpha_soft),
+        .status_detect_threshold_soft(cfar_detect_threshold_soft),
+        .status_detect_count_cand(cfar_detect_count_cand),
+
+        // PR-AB.b expanded commit 5: beam-ready handshake watchdog sticky.
+        // Source domain is clk_100m; usb_data_interface_ft2232h hands it to
+        // ft_clk through the same status-bit CDC convention used for the
+        // F-6.4 watchdog and F-1.2 overrun stickies above. Packed into
+        // status_words[4][1] downstream — see word-4 layout note in
+        // usb_data_interface_ft2232h.v.
+        .status_beam_handshake_watchdog(rx_beam_handshake_watchdog)
     );
 
     // FT601 ports unused in FT2232H mode — tie off
@@ -871,6 +1103,19 @@ endgenerate
 // we simply sample them in clk_100m when the CDC'd pulse arrives.
 
 // Step 1: Toggle on cmd_valid pulse (ft601_clk domain)
+//
+// CDC INVARIANT (audit F-1.1): usb_cmd_opcode / usb_cmd_addr / usb_cmd_value
+// / usb_cmd_data MUST be driven to their final values BEFORE usb_cmd_valid
+// asserts, and held stable for at least (STAGES + 1) clk_100m cycles after
+// (i.e., until cmd_valid_100m has pulsed in the destination domain). These
+// buses cross from ft601_clk to clk_100m as quasi-static data, NOT through
+// a synchronizer — only the toggle bit above is CDC'd. If a future edit
+// moves the cmd_* register write to the SAME cycle as the toggle flip, or
+// drops the stability hold, the clk_100m sampler at the command decoder
+// will latch metastable bits and dispatch on a garbage opcode.
+// The source-side FSM in usb_data_interface_ft2232h.v / usb_data_interface.v
+// currently satisfies this by assigning the cmd_* buses several cycles
+// before pulsing cmd_valid and leaving them stable until the next command.
 reg cmd_valid_toggle_ft601;
 always @(posedge ft601_clk_buf or negedge sys_reset_ft601_n) begin
     if (!sys_reset_ft601_n)
@@ -904,31 +1149,41 @@ wire cmd_valid_100m = cmd_valid_toggle_100m ^ cmd_valid_toggle_100m_prev;
 // Step 4: Command decode registers in clk_100m domain
 // Sample cmd_data fields when CDC'd valid pulse arrives. Data is stable
 // because the read FSM holds cmd_opcode/addr/value until the next command.
-// NOTE: reg declarations for host_radar_mode, host_trigger_pulse,
-// host_detect_threshold, host_stream_control are in INTERNAL SIGNALS section
-// above (before rx_inst) to avoid Icarus Verilog forward-reference errors.
+// NOTE: reg declarations for host_detect_threshold, host_stream_control are
+// in INTERNAL SIGNALS section above (before rx_inst) to avoid Icarus Verilog
+// forward-reference errors.
 
 always @(posedge clk_100m_buf or negedge sys_reset_n) begin
     if (!sys_reset_n) begin
-        host_radar_mode    <= 2'b01;   // Default: auto-scan
-        host_trigger_pulse <= 1'b0;
         host_detect_threshold <= 16'd10000; // Default threshold
-        host_stream_control <= 3'b111;    // Default: all streams enabled
+        host_stream_control <= `RP_STREAM_CTRL_DEFAULT; // Default: all streams, mag-only mode
         host_gain_shift     <= 4'd0;      // Default: pass-through (no gain change)
-        // Gap 2: chirp timing defaults (match radar_mode_controller parameters)
-        host_long_chirp_cycles  <= 16'd3000;
-        host_long_listen_cycles <= 16'd13700;
-        host_guard_cycles       <= 16'd17540;
-        host_short_chirp_cycles <= 16'd50;
-        host_short_listen_cycles <= 16'd17450;
-        host_chirps_per_elev    <= 6'd32;
+        // Gap 2: chirp timing defaults (forwarded to chirp_scheduler).
+        // SHORT bumped to 100 cycles (1 us) for chirp-v2 SHORT waveform.
+        host_long_chirp_cycles    <= 16'd`RP_DEF_LONG_CHIRP_CYCLES;
+        host_long_listen_cycles   <= 16'd`RP_DEF_LONG_LISTEN_CYCLES;
+        host_guard_cycles         <= 16'd`RP_DEF_GUARD_CYCLES;
+        host_short_chirp_cycles   <= 16'd`RP_DEF_SHORT_CHIRP_CYCLES_V2;
+        host_short_listen_cycles  <= 16'd`RP_DEF_SHORT_LISTEN_CYCLES_V2;
+        host_medium_chirp_cycles  <= 16'd`RP_DEF_MEDIUM_CHIRP_CYCLES;   // PR-G G2
+        host_medium_listen_cycles <= 16'd`RP_DEF_MEDIUM_LISTEN_CYCLES;  // PR-G G2
+        // PR-F bumped RP_CHIRPS_PER_FRAME 32 -> 48 (3 sub-frames * 16); the
+        // chirps_per_elev register is echoed in status word 3 and used by host
+        // sanity-checking. Keep cold-reset value in lockstep with the truth.
+        host_chirps_per_elev      <= 6'd48;
+        // PR-U / M-8: 3'b111 = SHORT|MEDIUM|LONG all on (production 3-PRI ladder).
+        host_subframe_enable      <= `RP_DEF_SUBFRAME_ENABLE;
+        // PR-AB.b expanded commit 5: handshake disabled at cold-reset so any
+        // host or TB that doesn't drive PD8 keeps the legacy open-loop cadence.
+        // Production GUI writes 0x1A=1 after MCU has been verified.
+        host_handshake_enable     <= 1'b0;
         host_status_request     <= 1'b0;
         chirps_mismatch_error   <= 1'b0;
-        host_range_mode         <= 2'b00;     // Default: auto
         // CFAR defaults (disabled by default — backward-compatible)
         host_cfar_guard         <= 4'd2;      // 2 guard cells each side
         host_cfar_train         <= 5'd8;      // 8 training cells each side
-        host_cfar_alpha         <= 8'h30;     // alpha=3.0 (Q4.4)
+        host_cfar_alpha         <= `RP_DEF_CFAR_ALPHA;        // 3.0 (Q4.4)
+        host_cfar_alpha_soft    <= `RP_DEF_CFAR_ALPHA_SOFT;   // 1.5 (Q4.4) — PR-F
         host_cfar_mode          <= 2'b00;     // CA-CFAR
         host_cfar_enable        <= 1'b0;      // Disabled (simple threshold)
         // Ground clutter removal defaults (disabled — backward-compatible)
@@ -942,22 +1197,45 @@ always @(posedge clk_100m_buf or negedge sys_reset_n) begin
         host_agc_holdoff        <= 4'd4;      // 4 frames before gain-up
         // Self-test defaults
         host_self_test_trigger  <= 1'b0;      // Self-test idle
+        // AUDIT-C3: ADC format default (offset-binary matches SJ1 default)
+        host_adc_format         <= 2'b00;
+        // AUDIT-S25: AD9484 PWDN default = 0 (ADC powered up; matches the
+        // historical hard-tied state at radar_receiver_final.v:246 prior to
+        // this fix, so existing bringup behavior is preserved).
+        host_adc_pwdn           <= 1'b0;
     end else begin
-        host_trigger_pulse <= 1'b0;    // Self-clearing pulse
         host_status_request <= 1'b0;   // Self-clearing pulse
         host_self_test_trigger <= 1'b0;  // Self-clearing pulse
         if (cmd_valid_100m) begin
             case (usb_cmd_opcode)
-                8'h01: host_radar_mode     <= usb_cmd_value[1:0];
-                8'h02: host_trigger_pulse  <= 1'b1;
+                // 0x01 (RADAR_MODE) and 0x02 (TRIGGER_PULSE) retired in
+                // PR-AB.b expanded — single-mode FSM has no mode field.
                 8'h03: host_detect_threshold <= usb_cmd_value;
-                8'h04: host_stream_control <= usb_cmd_value[2:0];
+                // PR-G: protocol v2 has a single canonical encoding
+                // (Manhattan-mag doppler + 2-bit dense detect). Bits [5:3] of
+                // host_stream_control are RESERVED — host SHOULD write 0, RTL
+                // ignores them. The legacy AUDIT-C9 force-clamp + INERT FLAGS
+                // logic was removed when v1 was retired.
+                8'h04: host_stream_control <= {3'b000, usb_cmd_value[2:0]};
                 // Gap 2: chirp timing configuration
                 8'h10: host_long_chirp_cycles  <= usb_cmd_value;
                 8'h11: host_long_listen_cycles <= usb_cmd_value;
                 8'h12: host_guard_cycles       <= usb_cmd_value;
                 8'h13: host_short_chirp_cycles <= usb_cmd_value;
                 8'h14: host_short_listen_cycles <= usb_cmd_value;
+                // PR-G G2: MEDIUM ladder timings
+                8'h17: host_medium_chirp_cycles  <= usb_cmd_value;
+                8'h18: host_medium_listen_cycles <= usb_cmd_value;
+                // PR-U / M-8: sub-frame enable mask {LONG, MEDIUM, SHORT} =
+                // {value[2], value[1], value[0]}. Surfaced in v2 frame byte 2
+                // bits[5:3] so host CRT can detect mask != 3'b111 and degrade
+                // confidence rather than mis-attribute the SF axis.
+                8'h19: host_subframe_enable      <= usb_cmd_value[2:0];
+                // PR-AB.b expanded commit 5: beam-ready handshake enable.
+                // value[0]=1 makes chirp_scheduler stall in S_BEAM_WAIT after
+                // each frame_pulse until the MCU toggles PD8 (or watchdog
+                // ~80 ms). value[0]=0 reverts to the legacy open-loop cadence.
+                8'h1A: host_handshake_enable     <= usb_cmd_value[0];
                 8'h15: begin
                     // Fix 4: Clamp chirps_per_elev to the fixed Doppler frame size.
                     // If host requests a different value, clamp and set error flag.
@@ -974,7 +1252,9 @@ always @(posedge clk_100m_buf or negedge sys_reset_n) begin
                     end
                 end
                 8'h16: host_gain_shift         <= usb_cmd_value[3:0];  // Fix 3: digital gain
-                8'h20: host_range_mode         <= usb_cmd_value[1:0];  // Fix 7: range mode
+                // 0x20 (RANGE_MODE) retired in PR-AB.b expanded — runtime
+                // 3km/20km presentation is driven by host_subframe_enable +
+                // per-waveform chirp/listen-cycles on a 200T build.
                 // CFAR configuration opcodes
                 8'h21: host_cfar_guard         <= usb_cmd_value[3:0];
                 8'h22: host_cfar_train         <= usb_cmd_value[4:0];
@@ -990,10 +1270,18 @@ always @(posedge clk_100m_buf or negedge sys_reset_n) begin
                 8'h2A: host_agc_attack         <= usb_cmd_value[3:0];
                 8'h2B: host_agc_decay          <= usb_cmd_value[3:0];
                 8'h2C: host_agc_holdoff        <= usb_cmd_value[3:0];
+                // PR-G: 2-tier CFAR — soft (candidate) threshold multiplier.
+                // Default RP_DEF_CFAR_ALPHA_SOFT = 0x18 (1.5 in Q4.4, Pfa~10⁻⁵).
+                8'h2D: host_cfar_alpha_soft    <= usb_cmd_value[7:0];
                 // Board bring-up self-test opcodes
                 8'h30: host_self_test_trigger  <= 1'b1;  // Trigger self-test
                 8'h31: host_status_request     <= 1'b1;  // Self-test readback (status alias)
                 // 0x31: readback handled via status mechanism (latched results)
+                // AUDIT-S25: AD9484 power-down control (active-high). Lets MCU
+                // recover the ADC from a stuck state without dropping main power.
+                8'h32: host_adc_pwdn           <= usb_cmd_value[0];
+                // AUDIT-C3: ADC format select (matches AD9484 SCLK/DFS strap SJ1).
+                8'h33: host_adc_format         <= usb_cmd_value[1:0];
                 8'hFF: host_status_request     <= 1'b1;  // Gap 2: status readback
                 default: ;
             endcase
@@ -1005,8 +1293,6 @@ end
 // OUTPUT ASSIGNMENTS
 // ============================================================================
 
-assign current_elevation = tx_current_elevation;
-assign current_azimuth = tx_current_azimuth;
 assign current_chirp = tx_current_chirp_sync;        // Use CDC-synchronized version
 assign new_chirp_frame = tx_new_chirp_frame_sync;    // Use CDC-synchronized version
 
@@ -1033,16 +1319,64 @@ end
 assign system_status = status_reg;
 
 // ============================================================================
-// FPGA→STM32 GPIO OUTPUTS (DIG_5, DIG_6, DIG_7)
+// FPGA→STM32 GPIO OUTPUTS (DIG_5, DIG_6, DIG_7) — AUDIT-S10 SPLIT + PR-AB.b
 // ============================================================================
-// DIG_5: AGC saturation flag — high when per-frame saturation_count > 0.
-//        STM32 reads PD13 to detect clipping and adjust ADAR1000 VGA gain.
-// DIG_6: AGC enable flag — mirrors host_agc_enable so STM32 outer-loop AGC
-//        tracks the FPGA register as single source of truth.
-// DIG_7: Reserved (tied low for future use).
-assign gpio_dig5 = (rx_agc_saturation_count != 8'd0);
-assign gpio_dig6 = host_agc_enable;
-assign gpio_dig7 = 1'b0;
+// AUDIT-S10: gpio_dig5 previously OR'd six unrelated flags (signal-saturation
+// AND control-faults), so the MCU outer-loop AGC could not distinguish
+// "I'm clipping, reduce RF gain" from "FFT chain stalled, reset me". Gain
+// reduction is the wrong response for a watchdog/CDC stall; it just hides the
+// stall behind a quiet receive chain. The split routes the two control-fault
+// classes (audit F-6.4 range-decimator watchdog, audit F-1.2 CIC→FIR CDC
+// overrun) to gpio_dig7 (PD15) so the MCU can react differently — log + reset
+// FPGA — without affecting the AGC loop. Status word visibility is added in
+// usb_data_interface[*_ft2232h].v so the host can graph each fault class
+// regardless of MCU consumption.
+//
+// PR-AB.b: gpio_dig6 is reassigned from a host_agc_enable mirror to the
+// chirp_scheduler frame_pulse, stretched to ~100 ns for clean STM32 EXTI
+// capture on PD14. The STM32 firmware swaps HAL_Delay(BEAM_PATTERN_DWELL_MS)
+// for an EXTI-driven semaphore acquire so per-pattern dwell tracks the
+// actual ladder length — drift-free, mask-aware (a 2-subframe 3 km variant
+// runs at the shorter cadence automatically because chirp_scheduler.frame_pulse
+// fires at the wrap of whatever subframes are enabled). Outer-loop AGC moves
+// to always-on in production firmware (saturation handling shouldn't be
+// optional); host_agc_enable register stays for status display + bench build
+// flag MCU_AGC_FORCE_DISABLED keeps a manual-gain path for ADAR1000
+// calibration / level checks / RX gain sweeps.
+//
+// DIG_5 (PD13): Signal-chain saturation — outer-loop AGC reduces RF gain.
+//               Asserts on AGC clipping, DDC mixer/filter overflow, or MTI
+//               2-pulse saturation (audit F-6.1/F-6.3).
+// DIG_6 (PD14): Stretched chirp_scheduler frame_pulse for STM32 dwell sync.
+//               1-cycle source pulse @ 100 MHz, stretched to 10 cycles
+//               (100 ns). Period tracks the enabled-subframe ladder
+//               (8.05 ms full 3-PRI, 5.38 ms SHORT+MEDIUM, 2.80 ms SHORT-only).
+// DIG_7 (PD15): Control-chain fault — MCU should log + consider FPGA reset.
+//               Asserts on range-decimator watchdog (audit F-6.4) or CIC→FIR
+//               CDC overrun (audit F-1.2). PD15 stuck-high sampler in MCU
+//               main loop fires attemptErrorRecovery(ERROR_FPGA_DSP_STALL).
+assign gpio_dig5 = (rx_agc_saturation_count != 8'd0)
+                 | rx_ddc_overflow_any
+                 | (rx_ddc_saturation_count != 3'd0)
+                 | (rx_mti_saturation_count != 8'd0);
+
+// PR-AB.b: 10-cycle stretcher on sched_frame_pulse. STM32 EXTI on PD14 needs
+// ≥2 APB clocks (~12 ns @ 168 MHz APB) to latch the rising edge; 100 ns gives
+// generous margin while staying well below the shortest dwell (2.80 ms =
+// SHORT-only) so back-to-back pulses never overlap.
+reg [3:0] frame_pulse_stretch_count;
+always @(posedge clk_100m_buf or negedge sys_reset_n) begin
+    if (!sys_reset_n)
+        frame_pulse_stretch_count <= 4'd0;
+    else if (sched_frame_pulse)
+        frame_pulse_stretch_count <= 4'd10;           // 10 cycles = 100 ns @ 100 MHz
+    else if (frame_pulse_stretch_count != 4'd0)
+        frame_pulse_stretch_count <= frame_pulse_stretch_count - 4'd1;
+end
+assign gpio_dig6 = (frame_pulse_stretch_count != 4'd0);
+
+assign gpio_dig7 = rx_range_decim_watchdog    // audit F-6.4
+                 | rx_ddc_cic_fir_overrun;    // audit F-1.2
 
 // ============================================================================
 // DEBUG AND VERIFICATION

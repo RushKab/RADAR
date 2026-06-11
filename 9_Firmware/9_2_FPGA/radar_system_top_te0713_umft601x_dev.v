@@ -128,14 +128,12 @@ usb_data_interface usb_inst (
     .status_request(status_request_reg),
     .status_cfar_threshold(16'h1234),
     .status_stream_ctrl(stream_control_reg),
-    .status_radar_mode(2'b00),
     .status_long_chirp(16'd3000),
     .status_long_listen(16'd13700),
     .status_guard(16'd17540),
     .status_short_chirp(16'd50),
     .status_short_listen(16'd17450),
     .status_chirps_per_elev(6'd32),
-    .status_range_mode(2'b01),
     .status_self_test_flags(5'b11111),
     .status_self_test_detail(8'hA5),
     .status_self_test_busy(1'b0),
@@ -143,7 +141,10 @@ usb_data_interface usb_inst (
     .status_agc_current_gain(4'd0),
     .status_agc_peak_magnitude(8'd0),
     .status_agc_saturation_count(8'd0),
-    .status_agc_enable(1'b0)
+    .status_agc_enable(1'b0),
+    // AUDIT-S10: control-fault flags tied off on dev board (no DDC/decimator)
+    .status_range_decim_watchdog(1'b0),
+    .status_ddc_cic_fir_overrun(1'b0)
 );
 
 endmodule

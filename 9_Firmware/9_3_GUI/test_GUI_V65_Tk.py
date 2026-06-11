@@ -21,6 +21,11 @@ from radar_protocol import (
     HEADER_BYTE, FOOTER_BYTE, STATUS_HEADER_BYTE,
     NUM_RANGE_BINS, NUM_DOPPLER_BINS,
     DATA_PACKET_SIZE,
+    BULK_FRAME_HEADER_SIZE, BULK_FRAME_MAX_SIZE,
+    BULK_RANGE_SECTION_BYTES, BULK_FOOTER_SIZE,
+    BULK_FLAG_STREAM_RANGE, BULK_FLAG_STREAM_DOPPLER, BULK_FLAG_STREAM_CFAR,
+    BULK_FLAGS_RESERVED_MASK,
+    RP_USB_PROTOCOL_VERSION, STATUS_PACKET_SIZE,
 )
 from GUI_V65_Tk import DemoTarget, DemoSimulator, _ReplayController
 
@@ -121,18 +126,23 @@ class TestRadarProtocol(unittest.TestCase):
     # ----------------------------------------------------------------
     # Status packet parsing
     # ----------------------------------------------------------------
-    def _make_status_packet(self, mode=1, stream=7, threshold=10000,
+    def _make_status_packet(self, stream=7, threshold=10000,
                             long_chirp=3000, long_listen=13700,
                             guard=17540, short_chirp=50,
-                            short_listen=17450, chirps=32, range_mode=0,
+                            short_listen=17450, chirps=32,
                             st_flags=0, st_detail=0, st_busy=0,
-                            agc_gain=0, agc_peak=0, agc_sat=0, agc_enable=0):
-        """Build a 26-byte status response matching FPGA format (Build 26)."""
+                            agc_gain=0, agc_peak=0, agc_sat=0, agc_enable=0,
+                            chirps_mismatch=0,
+                            beam_handshake_watchdog=0,
+                            cand_count=0, thr_soft=0, frame_drop=0,
+                            medium_chirp=0, medium_listen=0):
+        """Build an M-5 34-byte status response matching FPGA format."""
         pkt = bytearray()
         pkt.append(STATUS_HEADER_BYTE)
 
-        # Word 0: {0xFF[31:24], mode[23:22], stream[21:19], 3'b000[18:16], threshold[15:0]}
-        w0 = (0xFF << 24) | ((mode & 0x03) << 22) | ((stream & 0x07) << 19) | (threshold & 0xFFFF)
+        # Word 0: {0xFF[31:24], reserved[23:22], stream[21:19], 3'b000[18:16], threshold[15:0]}
+        # PR-AB.b expanded: bits [23:22] formerly radar_mode, now reserved 0.
+        w0 = (0xFF << 24) | ((stream & 0x07) << 19) | (threshold & 0xFFFF)
         pkt += struct.pack(">I", w0)
 
         # Word 1: {long_chirp, long_listen}
@@ -147,17 +157,34 @@ class TestRadarProtocol(unittest.TestCase):
         w3 = ((short_listen & 0xFFFF) << 16) | (chirps & 0x3F)
         pkt += struct.pack(">I", w3)
 
-        # Word 4: {agc_current_gain[3:0], agc_peak_magnitude[7:0],
-        #          agc_saturation_count[7:0], agc_enable, 9'd0, range_mode[1:0]}
+        # Word 4: {agc_current_gain[31:28], agc_peak_magnitude[27:20],
+        #          agc_saturation_count[19:12], agc_enable[11],
+        #          chirps_mismatch[10], reserved[9:2],
+        #          beam_handshake_watchdog[1], reserved[0]}
+        # PR-AB.b expanded commit 5: bit [1] is the chirp_scheduler
+        # S_BEAM_WAIT sticky watchdog flag (reset_n clear). The 8-bit
+        # alpha_soft echo at [9:2] is FT2232H-only; this co-spec
+        # builder leaves [9:2] reserved-0 like the FT601 path.
         w4 = (((agc_gain & 0x0F) << 28) | ((agc_peak & 0xFF) << 20) |
               ((agc_sat & 0xFF) << 12) | ((agc_enable & 0x01) << 11) |
-              (range_mode & 0x03))
+              ((chirps_mismatch & 0x01) << 10) |
+              ((beam_handshake_watchdog & 0x01) << 1))
         pkt += struct.pack(">I", w4)
 
-        # Word 5: {7'd0, self_test_busy, 8'd0, self_test_detail[7:0],
-        #           3'd0, self_test_flags[4:0]}
-        w5 = ((st_busy & 0x01) << 24) | ((st_detail & 0xFF) << 8) | (st_flags & 0x1F)
+        # Word 5: {frame_drop[31:25], self_test_busy[24], 8'd0,
+        #           self_test_detail[15:8], 3'd0, self_test_flags[4:0]}
+        w5 = (((frame_drop & 0x7F) << 25) | ((st_busy & 0x01) << 24)
+              | ((st_detail & 0xFF) << 8) | (st_flags & 0x1F))
         pkt += struct.pack(">I", w5)
+
+        # Word 6 (PR-G 2-tier CFAR telemetry):
+        # high 16 bits = detect_count_cand, low 16 bits = detect_threshold_soft
+        w6 = ((cand_count & 0xFFFF) << 16) | (thr_soft & 0xFFFF)
+        pkt += struct.pack(">I", w6)
+
+        # Word 7 (M-5 MEDIUM PRI readback): {medium_chirp[31:16], medium_listen[15:0]}
+        w7 = ((medium_chirp & 0xFFFF) << 16) | (medium_listen & 0xFFFF)
+        pkt += struct.pack(">I", w7)
 
         pkt.append(FOOTER_BYTE)
         return bytes(pkt)
@@ -166,7 +193,6 @@ class TestRadarProtocol(unittest.TestCase):
         raw = self._make_status_packet()
         sr = RadarProtocol.parse_status_packet(raw)
         self.assertIsNotNone(sr)
-        self.assertEqual(sr.radar_mode, 1)
         self.assertEqual(sr.stream_ctrl, 7)
         self.assertEqual(sr.cfar_threshold, 10000)
         self.assertEqual(sr.long_chirp, 3000)
@@ -175,15 +201,30 @@ class TestRadarProtocol(unittest.TestCase):
         self.assertEqual(sr.short_chirp, 50)
         self.assertEqual(sr.short_listen, 17450)
         self.assertEqual(sr.chirps_per_elev, 32)
-        self.assertEqual(sr.range_mode, 0)
+        self.assertEqual(sr.chirps_mismatch, 0)
+        self.assertEqual(sr.beam_handshake_watchdog, 0)
 
-    def test_parse_status_range_mode(self):
-        raw = self._make_status_packet(range_mode=2)
+    def test_parse_status_chirps_mismatch(self):
+        # TX-G: bit 10 of word 4 must round-trip without disturbing neighbours.
+        raw = self._make_status_packet(chirps_mismatch=1, agc_enable=1)
         sr = RadarProtocol.parse_status_packet(raw)
-        self.assertEqual(sr.range_mode, 2)
+        self.assertEqual(sr.chirps_mismatch, 1)
+        self.assertEqual(sr.agc_enable, 1)
+        self.assertEqual(sr.beam_handshake_watchdog, 0)
+
+    def test_parse_status_beam_handshake_watchdog(self):
+        # PR-AB.b expanded commit 5: bit 1 of word 4 must round-trip without
+        # bleeding into chirps_mismatch (bit 10) or the reserved [0] bit.
+        raw = self._make_status_packet(beam_handshake_watchdog=1)
+        sr = RadarProtocol.parse_status_packet(raw)
+        self.assertEqual(sr.beam_handshake_watchdog, 1)
+        self.assertEqual(sr.chirps_mismatch, 0)
+        self.assertEqual(sr.agc_enable, 0)
 
     def test_parse_status_too_short(self):
-        self.assertIsNone(RadarProtocol.parse_status_packet(b"\xBB" + b"\x00" * 20))
+        # Anything under STATUS_PACKET_SIZE (34 post-M-5) must be rejected.
+        # 33-byte input = header + 32 bytes (one short of valid).
+        self.assertIsNone(RadarProtocol.parse_status_packet(b"\xBB" + b"\x00" * 32))
 
     def test_parse_status_wrong_header(self):
         raw = self._make_status_packet()
@@ -192,8 +233,110 @@ class TestRadarProtocol(unittest.TestCase):
 
     def test_parse_status_wrong_footer(self):
         raw = bytearray(self._make_status_packet())
-        raw[25] = 0x00  # corrupt footer (was at index 21 in old 5-word format)
+        raw[STATUS_PACKET_SIZE - 1] = 0x00  # corrupt footer
         self.assertIsNone(RadarProtocol.parse_status_packet(bytes(raw)))
+
+    def test_parse_status_word6_2tier_cfar(self):
+        """PR-G v2: word[6] high-half = detect_count_cand, low-half = detect_threshold_soft."""
+        raw = self._make_status_packet(cand_count=0x0A5C, thr_soft=0x1234)
+        sr = RadarProtocol.parse_status_packet(raw)
+        self.assertIsNotNone(sr)
+        self.assertEqual(sr.detect_count_cand, 0x0A5C)
+        self.assertEqual(sr.detect_threshold_soft, 0x1234)
+
+    def test_parse_status_word7_medium_pri_readback(self):
+        """M-5: word[7] high-half = medium_chirp, low-half = medium_listen.
+
+        Closes the 161-µs MEDIUM PRI visibility gap left by PR-G (status word 3
+        had only 10 reserved bits, not enough for a second 16-bit pair). Default
+        production values: 500 cycles MEDIUM_CHIRP / 15600 cycles MEDIUM_LISTEN
+        per RP_DEF_MEDIUM_*_CYCLES — picked here as the round-trip canary.
+        """
+        raw = self._make_status_packet(medium_chirp=500, medium_listen=15600)
+        sr = RadarProtocol.parse_status_packet(raw)
+        self.assertIsNotNone(sr)
+        self.assertEqual(sr.medium_chirp, 500)
+        self.assertEqual(sr.medium_listen, 15600)
+        # Defaults for unrelated fields must still be zero — guards against
+        # bit-stealing into word 7 from neighbours.
+        self.assertEqual(sr.detect_count_cand, 0)
+        self.assertEqual(sr.detect_threshold_soft, 0)
+        # Packet length matches new STATUS_PACKET_SIZE.
+        self.assertEqual(len(raw), STATUS_PACKET_SIZE)
+        self.assertEqual(STATUS_PACKET_SIZE, 34)
+
+    def test_parse_status_word7_max_values(self):
+        """M-5: 16-bit max in both halves of word 7 round-trips clean (no overflow)."""
+        raw = self._make_status_packet(medium_chirp=0xFFFF, medium_listen=0xFFFF)
+        sr = RadarProtocol.parse_status_packet(raw)
+        self.assertEqual(sr.medium_chirp, 0xFFFF)
+        self.assertEqual(sr.medium_listen, 0xFFFF)
+
+    def test_parse_status_word4_layout_co_spec(self):
+        """GUI-S3: pin status word 4 bit positions to the FPGA word builder.
+
+        Canonical layout per usb_data_interface.v:376-380 and
+        usb_data_interface_ft2232h.v:675-679 — exactly one source of truth
+        in this test, so any future drift between FPGA and GUI trips here:
+
+            [31:28] agc_current_gain         (4-bit)
+            [27:20] agc_peak_magnitude       (8-bit)
+            [19:12] agc_saturation_count     (8-bit)
+            [11]    agc_enable               (1-bit)
+            [10]    chirps_mismatch          (1-bit, TX-G)
+            [9:2]   reserved / alpha_soft    (8 bits — FT601 leaves zero; FT2232H
+                                              echoes host_cfar_alpha_soft. This
+                                              co-spec builder uses the FT601
+                                              layout so the builder remains
+                                              path-agnostic.)
+            [1]     beam_handshake_watchdog  (1-bit sticky, PR-AB.b expanded
+                                              commit 5)
+            [0]     reserved                 (1-bit; was range_mode[0], retired
+                                              in PR-AB.b expanded)
+
+        For each field we set ONLY that field to its max, build the packet,
+        parse, and assert (a) the field reads back correctly and (b) every
+        other field reads back zero. Catches both LSB drift and width drift
+        on either side of the wire.
+        """
+        layout = [
+            # (field_name, builder_kwarg, lsb, width, parsed_attr)
+            ("agc_current_gain",        "agc_gain",        28, 4, "agc_current_gain"),
+            ("agc_peak_magnitude",      "agc_peak",        20, 8, "agc_peak_magnitude"),
+            ("agc_saturation_count",    "agc_sat",         12, 8, "agc_saturation_count"),
+            ("agc_enable",              "agc_enable",      11, 1, "agc_enable"),
+            ("chirps_mismatch",         "chirps_mismatch", 10, 1, "chirps_mismatch"),
+            ("beam_handshake_watchdog", "beam_handshake_watchdog",
+                                                            1, 1, "beam_handshake_watchdog"),
+        ]
+        # Sanity: layout fields + reserved [9:2] (8 bits) + reserved [0] (1 bit)
+        # must cover exactly 32 bits.
+        used = sum(width for _, _, _, width, _ in layout)
+        self.assertEqual(used + 9, 32,
+            "word 4 layout (incl. reserved [9:2] + [0]) must total 32 bits")
+
+        # No two fields may overlap.
+        occupied = set()
+        for name, _, lsb, width, _ in layout:
+            bits = set(range(lsb, lsb + width))
+            self.assertFalse(occupied & bits,
+                f"{name} bits {sorted(bits)} overlap previously-allocated bits")
+            occupied |= bits
+
+        other_attrs = [attr for _, _, _, _, attr in layout]
+
+        for name, kwarg, _lsb, width, attr in layout:
+            max_val = (1 << width) - 1
+            raw = self._make_status_packet(**{kwarg: max_val})
+            sr = RadarProtocol.parse_status_packet(raw)
+            self.assertIsNotNone(sr, f"{name}: parse failed")
+            self.assertEqual(getattr(sr, attr), max_val,
+                f"{name}: round-trip mismatch (set={max_val}, got={getattr(sr, attr)})")
+            for other in other_attrs:
+                if other == attr:
+                    continue
+                self.assertEqual(getattr(sr, other), 0,
+                    f"{name} max value bled into {other} -- bit-position drift?")
 
     def test_parse_status_self_test_all_pass(self):
         """Status with all self-test flags set (all tests pass)."""
@@ -236,10 +379,11 @@ class TestRadarProtocol(unittest.TestCase):
         self.assertEqual(sr.self_test_detail, 0)
         self.assertEqual(sr.self_test_busy, 0)
 
-    def test_status_packet_is_26_bytes(self):
-        """Verify status packet is exactly 26 bytes."""
+    def test_status_packet_is_34_bytes(self):
+        """M-5: status packet is 34 bytes (1 + 8*4 + 1; was 30 / PR-G 7 words)."""
         raw = self._make_status_packet()
-        self.assertEqual(len(raw), 26)
+        self.assertEqual(len(raw), STATUS_PACKET_SIZE)
+        self.assertEqual(len(raw), 34)
 
     # ----------------------------------------------------------------
     # Boundary detection
@@ -264,6 +408,288 @@ class TestRadarProtocol(unittest.TestCase):
         boundaries = RadarProtocol.find_packet_boundaries(buf)
         self.assertEqual(len(boundaries), 0)
 
+    def test_find_boundaries_rejects_false_data_header(self):
+        """GUI-S1: a stray 0xAA followed by 0x55 ten bytes later but with
+        invalid byte-9 structure must NOT be accepted as a packet."""
+        # Forge: header=0xAA, then 8 bytes of payload, byte 9 = 0xFF (bits
+        # [6:1] all set — invalid: real packets have these zeroed),
+        # then 0x55 footer. Old parser would accept; new parser rejects.
+        forged = bytes([0xAA] + [0x00] * 8 + [0xFF, 0x55])
+        real = self._make_data_packet()
+        buf = forged + real
+        boundaries = RadarProtocol.find_packet_boundaries(buf)
+        # Must skip the forged 11 bytes and lock onto the real packet.
+        self.assertEqual(len(boundaries), 1)
+        self.assertEqual(boundaries[0], (11, 22, "data"))
+
+    def test_find_boundaries_rejects_false_status_header(self):
+        """GUI-S1: a stray 0xBB without 0xFF at offset+1 must NOT be
+        accepted as a status packet — even if 0x55 lands at the right position."""
+        # PR-G v2: 30-byte status; forge byte 1 = 0x00 (not 0xFF).
+        forged = bytes([0xBB] + [0x00] * (STATUS_PACKET_SIZE - 2) + [0x55])
+        self.assertEqual(len(forged), STATUS_PACKET_SIZE)
+        real = self._make_data_packet()
+        buf = forged + real
+        boundaries = RadarProtocol.find_packet_boundaries(buf)
+        # Forged status rejected; real data packet found inside the buffer.
+        data_hits = [b for b in boundaries if b[2] == "data"]
+        status_hits = [b for b in boundaries if b[2] == "status"]
+        self.assertEqual(len(status_hits), 0)
+        self.assertGreaterEqual(len(data_hits), 1)
+
+    def test_find_boundaries_recovers_after_byte_drop(self):
+        """GUI-S1: simulate a single-byte drop — parser should re-lock on
+        the next intact packet rather than smearing forever."""
+        good = self._make_data_packet(detection=0)
+        # Drop byte 5 of the first packet to mimic USB byte loss.
+        corrupted = good[:5] + good[6:]  # now 10 bytes, no full packet
+        buf = corrupted + good + good  # two intact packets follow
+        boundaries = RadarProtocol.find_packet_boundaries(buf)
+        # We expect to recover and find at least the two intact tails.
+        self.assertGreaterEqual(len(boundaries), 2)
+        # Both recovered packets must be valid data packets.
+        for start, end, ptype in boundaries:
+            self.assertEqual(ptype, "data")
+            self.assertIsNotNone(RadarProtocol.parse_data_packet(buf[start:end]))
+
+
+class TestBulkFrameParser(unittest.TestCase):
+    """AUDIT-C9: parser for the FT2232H bulk per-frame wire format."""
+
+    def _build_bulk_frame(
+        self,
+        flags: int = (BULK_FLAG_STREAM_RANGE | BULK_FLAG_STREAM_DOPPLER
+                      | BULK_FLAG_STREAM_CFAR),
+        frame_number: int = 0xBEEF,
+        n_range: int = NUM_RANGE_BINS,
+        n_doppler: int = NUM_DOPPLER_BINS,
+        range_seed: int = 1,
+        doppler_seed: int = 2,
+        cfar_seed: int = 3,
+        bad_footer: bool = False,
+        version: int = RP_USB_PROTOCOL_VERSION,
+    ) -> tuple[bytes, np.ndarray, np.ndarray, np.ndarray]:
+        """Synthesize a PR-G v2 bulk frame matching usb_data_interface_ft2232h.v.
+
+        Returns (frame_bytes, range_profile, doppler_mag, cfar_codes). The
+        latter three are the source-of-truth arrays used to generate the
+        bytes; tests can assert round-trip equality. cfar_codes carries
+        2-bit values 0..3 (NONE/CAND/CONFIRM/RSVD).
+        """
+        rng_r = np.random.RandomState(range_seed)
+        rng_d = np.random.RandomState(doppler_seed)
+        rng_c = np.random.RandomState(cfar_seed)
+
+        range_profile = (rng_r.randint(0, 65535, size=n_range)
+                         .astype(np.uint16) if (flags & BULK_FLAG_STREAM_RANGE)
+                         else None)
+        doppler_mag = (rng_d.randint(0, 65535, size=(n_range, n_doppler))
+                       .astype(np.uint16) if (flags & BULK_FLAG_STREAM_DOPPLER)
+                       else None)
+        # PR-F 2-tier dense detect: 2 bits per cell (codes 0..3).
+        cfar_codes = (rng_c.randint(0, 4, size=(n_range, n_doppler))
+                      .astype(np.uint8) if (flags & BULK_FLAG_STREAM_CFAR)
+                      else None)
+
+        out = bytearray()
+        out.append(HEADER_BYTE)
+        # PR-G v2: byte 1 is the protocol version. Tests can override
+        # `version` to exercise rejection.
+        out.append(version & 0xFF)
+        # Don't mask reserved bits — the parser must reject any byte with
+        # bits in BULK_FLAGS_RESERVED_MASK set, and the rejection test
+        # relies on those bits actually surviving into the synthesized frame.
+        out.append(flags & 0xFF)
+        out.append((frame_number >> 8) & 0xFF)
+        out.append(frame_number & 0xFF)
+        out.append((n_range >> 8) & 0xFF)
+        out.append(n_range & 0xFF)
+        out.append((n_doppler >> 8) & 0xFF)
+        out.append(n_doppler & 0xFF)
+        if range_profile is not None:
+            out += range_profile.astype(">u2").tobytes()
+        if doppler_mag is not None:
+            out += doppler_mag.astype(">u2").tobytes()
+        if cfar_codes is not None:
+            # Pack 4 cells per byte, MSB-first within byte (matches FPGA emit).
+            # Local bytes_per_range tracks the *actual* n_doppler so tests
+            # passing n_doppler != NUM_DOPPLER_BINS don't overflow the row.
+            bytes_per_range = (n_doppler * 2 + 7) // 8
+            packed = np.zeros((n_range, bytes_per_range), dtype=np.uint8)
+            for d_idx in range(n_doppler):
+                byte_idx = d_idx // 4
+                shift = (3 - (d_idx % 4)) * 2
+                packed[:, byte_idx] |= ((cfar_codes[:, d_idx] & 0x03) << shift).astype(np.uint8)
+            out += packed.tobytes()
+        out.append(0x00 if bad_footer else FOOTER_BYTE)
+        return bytes(out), range_profile, doppler_mag, cfar_codes
+
+    def test_parse_full_frame_round_trip(self):
+        """All-streams mag-only round trip: every cell exact."""
+        raw, rprof, dmag, cdense = self._build_bulk_frame()
+        parsed = RadarProtocol.parse_bulk_frame(raw)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["frame_number"], 0xBEEF)
+        self.assertEqual(parsed["n_range"], NUM_RANGE_BINS)
+        self.assertEqual(parsed["n_doppler"], NUM_DOPPLER_BINS)
+        self.assertEqual(parsed["frame_size"], BULK_FRAME_MAX_SIZE)
+        np.testing.assert_array_equal(parsed["range_profile"], rprof)
+        np.testing.assert_array_equal(parsed["doppler_mag"], dmag)
+        np.testing.assert_array_equal(parsed["cfar_dense"], cdense)
+
+    def test_parse_range_only(self):
+        raw, rprof, _dmag, _cdense = self._build_bulk_frame(flags=BULK_FLAG_STREAM_RANGE)
+        parsed = RadarProtocol.parse_bulk_frame(raw)
+        self.assertIsNotNone(parsed)
+        np.testing.assert_array_equal(parsed["range_profile"], rprof)
+        self.assertIsNone(parsed["doppler_mag"])
+        self.assertIsNone(parsed["cfar_dense"])
+        self.assertEqual(
+            parsed["frame_size"],
+            BULK_FRAME_HEADER_SIZE + BULK_RANGE_SECTION_BYTES + BULK_FOOTER_SIZE,
+        )
+
+    def test_parse_doppler_only(self):
+        raw, _rprof, dmag, _cdense = self._build_bulk_frame(flags=BULK_FLAG_STREAM_DOPPLER)
+        parsed = RadarProtocol.parse_bulk_frame(raw)
+        self.assertIsNotNone(parsed)
+        self.assertIsNone(parsed["range_profile"])
+        np.testing.assert_array_equal(parsed["doppler_mag"], dmag)
+        self.assertIsNone(parsed["cfar_dense"])
+
+    def test_parse_cfar_only(self):
+        raw, _rprof, _dmag, cdense = self._build_bulk_frame(flags=BULK_FLAG_STREAM_CFAR)
+        parsed = RadarProtocol.parse_bulk_frame(raw)
+        self.assertIsNotNone(parsed)
+        np.testing.assert_array_equal(parsed["cfar_dense"], cdense)
+
+    def test_parse_no_streams(self):
+        """PR-G v2: header + footer only is 9 + 1 = 10 bytes."""
+        raw, *_ = self._build_bulk_frame(flags=0)
+        self.assertEqual(len(raw), BULK_FRAME_HEADER_SIZE + BULK_FOOTER_SIZE)
+        parsed = RadarProtocol.parse_bulk_frame(raw)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["frame_size"], BULK_FRAME_HEADER_SIZE + BULK_FOOTER_SIZE)
+
+    def test_reject_wrong_version_byte(self):
+        """PR-G v2: byte 1 must equal RP_USB_PROTOCOL_VERSION."""
+        raw, *_ = self._build_bulk_frame(version=0x01)
+        self.assertIsNone(RadarProtocol.parse_bulk_frame(raw))
+
+    def test_reject_reserved_bits_set(self):
+        """Reserved high bits (BULK_FLAGS_RESERVED_MASK) must be zero."""
+        raw, *_ = self._build_bulk_frame(flags=BULK_FLAG_STREAM_DOPPLER | 0x80)
+        self.assertIsNone(RadarProtocol.parse_bulk_frame(raw))
+
+    def test_reject_wrong_n_range(self):
+        raw, *_ = self._build_bulk_frame(n_range=999)
+        # Note: the synthesized payload size is wrong too but the n_range
+        # check fires before any payload-size checks.
+        self.assertIsNone(RadarProtocol.parse_bulk_frame(raw))
+
+    def test_reject_wrong_n_doppler(self):
+        raw, *_ = self._build_bulk_frame(n_doppler=64)
+        self.assertIsNone(RadarProtocol.parse_bulk_frame(raw))
+
+    def test_reject_missing_footer(self):
+        raw, *_ = self._build_bulk_frame(bad_footer=True)
+        self.assertIsNone(RadarProtocol.parse_bulk_frame(raw))
+
+    def test_reject_wrong_header(self):
+        raw, *_ = self._build_bulk_frame()
+        bad = b"\x00" + raw[1:]
+        self.assertIsNone(RadarProtocol.parse_bulk_frame(bad))
+
+    def test_reject_truncated(self):
+        raw, *_ = self._build_bulk_frame()
+        self.assertIsNone(RadarProtocol.parse_bulk_frame(raw[:1000]))
+
+    def test_find_boundaries_two_frames(self):
+        f1, *_ = self._build_bulk_frame(frame_number=1)
+        f2, *_ = self._build_bulk_frame(frame_number=2)
+        buf = b"\x00\x12" + f1 + b"\x33" + f2  # garbage between/around frames
+        out = RadarProtocol.find_bulk_frame_boundaries(buf)
+        data = [(s, e, t) for (s, e, t) in out if t == "data"]
+        self.assertEqual(len(data), 2)
+        # Round-trip both
+        for s, _e, _t in data:
+            parsed = RadarProtocol.parse_bulk_frame(buf, offset=s)
+            self.assertIsNotNone(parsed)
+
+    def test_find_boundaries_with_status(self):
+        """Status packets (PR-G v2 30 B) coexist with bulk frames in the same stream."""
+        f1, *_ = self._build_bulk_frame()
+        # Build a minimal valid 30-byte status packet (byte 1 = 0xFF, footer = 0x55).
+        status = bytes([STATUS_HEADER_BYTE, 0xFF]
+                       + [0x00] * (STATUS_PACKET_SIZE - 3) + [FOOTER_BYTE])
+        self.assertEqual(len(status), STATUS_PACKET_SIZE)
+        buf = f1 + status
+        out = RadarProtocol.find_bulk_frame_boundaries(buf)
+        types = [t for _s, _e, t in out]
+        self.assertIn("data", types)
+        self.assertIn("status", types)
+
+    def test_find_boundaries_truncated_residual(self):
+        """A partial frame at the buffer tail is not returned (kept as residual)."""
+        f1, *_ = self._build_bulk_frame()
+        # Cut off the last 100 bytes — find_bulk_frame_boundaries must not
+        # return this frame; the caller keeps the bytes for next iteration.
+        buf = f1[:-100]
+        out = RadarProtocol.find_bulk_frame_boundaries(buf)
+        self.assertEqual([t for _s, _e, t in out], [])
+
+    def test_resync_after_byte_drop(self):
+        """A dropped byte at the head must not lock the parser onto false positives."""
+        f1, *_ = self._build_bulk_frame()
+        # Single garbage byte before the real frame.
+        buf = b"\x99" + f1
+        out = RadarProtocol.find_bulk_frame_boundaries(buf)
+        data = [(s, e, t) for (s, e, t) in out if t == "data"]
+        self.assertEqual(len(data), 1)
+        self.assertEqual(data[0][0], 1)  # frame starts at offset 1
+
+    def test_acquisition_dispatches_bulk_for_ft2232h(self):
+        """RadarAcquisition must select bulk format for FT2232H connections."""
+        ft = FT2232HConnection(mock=True)
+        ft.open()
+        q: queue.Queue = queue.Queue()
+        acq = RadarAcquisition(ft, q)
+        self.assertTrue(acq._is_bulk)
+        ft.close()
+
+    def test_acquisition_dispatches_legacy_for_ft601(self):
+        """RadarAcquisition must select legacy format for FT601 connections."""
+        ft = FT601Connection(mock=True)
+        ft.open()
+        q: queue.Queue = queue.Queue()
+        acq = RadarAcquisition(ft, q)
+        self.assertFalse(acq._is_bulk)
+        ft.close()
+
+    def test_ingest_bulk_frame_populates_radarframe(self):
+        """End-to-end: bulk parse → RadarFrame in queue with correct fields."""
+        ft = FT2232HConnection(mock=True)
+        ft.open()
+        q: queue.Queue = queue.Queue(maxsize=4)
+        acq = RadarAcquisition(ft, q)
+        # Drive one tick of run() manually instead of starting the thread.
+        chunk = ft.read(BULK_FRAME_MAX_SIZE * 2)
+        packets = RadarProtocol.find_bulk_frame_boundaries(chunk)
+        self.assertGreater(len(packets), 0)
+        for s, _e, t in packets:
+            if t == "data":
+                parsed = RadarProtocol.parse_bulk_frame(chunk, offset=s)
+                acq._ingest_bulk_frame(parsed)
+        ft.close()
+
+        frame = q.get_nowait()
+        self.assertIsInstance(frame, RadarFrame)
+        self.assertTrue(frame.mag_only)
+        # Mag-only mode: I/Q stay zero, magnitude carries data.
+        self.assertTrue((frame.range_doppler_i == 0).all())
+        self.assertTrue((frame.range_doppler_q == 0).all())
+        self.assertGreater(frame.magnitude.max(), 0)
+
 
 class TestFT2232HConnection(unittest.TestCase):
     """Test mock FT2232H connection."""
@@ -284,16 +710,20 @@ class TestFT2232HConnection(unittest.TestCase):
         conn.close()
 
     def test_mock_read_contains_valid_packets(self):
-        """Mock data should contain parseable data packets."""
+        """Mock data should contain a parseable bulk frame (AUDIT-C9)."""
         conn = FT2232HConnection(mock=True)
         conn.open()
-        raw = conn.read(4096)
-        packets = RadarProtocol.find_packet_boundaries(raw)
+        raw = conn.read(BULK_FRAME_MAX_SIZE * 2)
+        packets = RadarProtocol.find_bulk_frame_boundaries(raw)
         self.assertGreater(len(packets), 0)
-        for start, end, ptype in packets:
+        for start, _end, ptype in packets:
             if ptype == "data":
-                result = RadarProtocol.parse_data_packet(raw[start:end])
-                self.assertIsNotNone(result)
+                parsed = RadarProtocol.parse_bulk_frame(raw, offset=start)
+                self.assertIsNotNone(parsed)
+                self.assertEqual(parsed["n_range"], NUM_RANGE_BINS)
+                self.assertEqual(parsed["n_doppler"], NUM_DOPPLER_BINS)
+                # PR-G v2: only the low 3 stream-enable bits are valid.
+                self.assertEqual(parsed["flags"] & BULK_FLAGS_RESERVED_MASK, 0)
         conn.close()
 
     def test_mock_write(self):
@@ -413,6 +843,49 @@ class TestDataRecorder(unittest.TestCase):
             mag = f["frames/frame_000001/magnitude"][:]
             self.assertEqual(mag.shape, (NUM_RANGE_BINS, NUM_DOPPLER_BINS))
 
+    @unittest.skipUnless(
+        (lambda: (
+            __import__("importlib.util")
+            and __import__("importlib").util.find_spec("h5py") is not None
+        ))(),
+        "h5py not installed"
+    )
+    def test_record_frame_isolates_from_post_call_mutation(self):
+        # GUI-S2: the recorder must snapshot the frame's arrays so a
+        # consumer (or future in-place scaling) mutating the same RadarFrame
+        # after record_frame returns cannot tear the on-disk record.
+        import h5py
+        rec = DataRecorder()
+        rec.start(self.filepath)
+
+        frame = RadarFrame()
+        frame.frame_number = 42
+        frame.timestamp = 123.456
+        frame.magnitude = np.full((NUM_RANGE_BINS, NUM_DOPPLER_BINS), 7.0)
+        frame.range_profile = np.full(NUM_RANGE_BINS, 3.0)
+        frame.detections[0, 0] = 1
+        frame.range_doppler_i[1, 1] = 100
+        frame.range_doppler_q[2, 2] = -50
+
+        rec.record_frame(frame)
+
+        # Mutate every array in place AFTER recording — must not bleed into HDF5.
+        frame.magnitude.fill(0.0)
+        frame.range_profile.fill(0.0)
+        frame.detections.fill(0)
+        frame.range_doppler_i.fill(0)
+        frame.range_doppler_q.fill(0)
+
+        rec.stop()
+
+        with h5py.File(self.filepath, "r") as f:
+            fg = f["frames/frame_000000"]
+            self.assertTrue(np.all(fg["magnitude"][:] == 7.0))
+            self.assertTrue(np.all(fg["range_profile"][:] == 3.0))
+            self.assertEqual(fg["detections"][0, 0], 1)
+            self.assertEqual(fg["range_doppler_i"][1, 1], 100)
+            self.assertEqual(fg["range_doppler_q"][2, 2], -50)
+
 
 class TestRadarAcquisition(unittest.TestCase):
     """Test acquisition thread with mock connection."""
@@ -424,8 +897,8 @@ class TestRadarAcquisition(unittest.TestCase):
         acq = RadarAcquisition(conn, fq)
         acq.start()
 
-        # Wait for at least one frame (mock produces ~32 samples per read,
-        # need 2048 for a full frame, so may take a few seconds)
+        # AUDIT-C9: FT2232H mock now emits one full bulk frame per read
+        # (50 ms cadence in the mock), so a frame should land within ~100 ms.
         frame = None
         try:  # noqa: SIM105
             frame = fq.get(timeout=10)
@@ -436,12 +909,11 @@ class TestRadarAcquisition(unittest.TestCase):
         acq.join(timeout=3)
         conn.close()
 
-        # With mock data producing 32 packets per read at 50ms interval,
-        # a full frame (2048 samples) takes ~3.2s. Allow up to 10s.
         if frame is not None:
             self.assertIsInstance(frame, RadarFrame)
             self.assertEqual(frame.magnitude.shape,
                              (NUM_RANGE_BINS, NUM_DOPPLER_BINS))
+            self.assertTrue(frame.mag_only)
         # If no frame arrived in timeout, that's still OK for a fast CI run
 
     def test_acquisition_stop(self):
@@ -461,12 +933,15 @@ class TestRadarFrameDefaults(unittest.TestCase):
     """Test RadarFrame default initialization."""
 
     def test_default_shapes(self):
+        # Stale literals (64,32)/(64,) predated the GUI-C1 / Q3 alignment that
+        # bumped NUM_RANGE_BINS 64 -> 512 to match FPGA truth. Reference the
+        # constants so any future bin-count change updates the assertion too.
         f = RadarFrame()
-        self.assertEqual(f.range_doppler_i.shape, (64, 32))
-        self.assertEqual(f.range_doppler_q.shape, (64, 32))
-        self.assertEqual(f.magnitude.shape, (64, 32))
-        self.assertEqual(f.detections.shape, (64, 32))
-        self.assertEqual(f.range_profile.shape, (64,))
+        self.assertEqual(f.range_doppler_i.shape, (NUM_RANGE_BINS, NUM_DOPPLER_BINS))
+        self.assertEqual(f.range_doppler_q.shape, (NUM_RANGE_BINS, NUM_DOPPLER_BINS))
+        self.assertEqual(f.magnitude.shape, (NUM_RANGE_BINS, NUM_DOPPLER_BINS))
+        self.assertEqual(f.detections.shape, (NUM_RANGE_BINS, NUM_DOPPLER_BINS))
+        self.assertEqual(f.range_profile.shape, (NUM_RANGE_BINS,))
         self.assertEqual(f.detection_count, 0)
 
     def test_default_zeros(self):
@@ -544,18 +1019,29 @@ class TestOpcodeEnum(unittest.TestCase):
             self.assertFalse(hasattr(Opcode, name),
                              f"Legacy alias Opcode.{name} should not exist")
 
-    def test_radar_mode_names(self):
-        """New canonical names must exist and match FPGA opcodes."""
-        self.assertEqual(Opcode.RADAR_MODE, 0x01)
-        self.assertEqual(Opcode.TRIGGER_PULSE, 0x02)
+    def test_basic_control_opcodes(self):
+        """Canonical basic-control opcodes (0x03/0x04) match FPGA RTL.
+
+        PR-AB.b expanded retired RADAR_MODE (0x01) and TRIGGER_PULSE (0x02);
+        the legacy-alias test below ensures they stay absent.
+        """
         self.assertEqual(Opcode.DETECT_THRESHOLD, 0x03)
         self.assertEqual(Opcode.STREAM_CONTROL, 0x04)
 
+    def test_handshake_enable_opcode(self):
+        """PR-AB.b expanded commit 5: beam-ready handshake opcode = 0x1A."""
+        self.assertEqual(Opcode.HANDSHAKE_ENABLE, 0x1A)
+
     def test_all_rtl_opcodes_present(self):
-        """Every RTL opcode (from radar_system_top.v) has a matching Opcode enum member."""
-        expected = {0x01, 0x02, 0x03, 0x04,
+        """Every RTL opcode (from radar_system_top.v) has a matching Opcode enum member.
+
+        PR-AB.b expanded: 0x01 / 0x02 / 0x20 retired from the FPGA dispatch
+        case-block; they must NOT reappear in the Opcode enum.
+        """
+        expected = {0x03, 0x04,
                     0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16,
-                    0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                    0x17, 0x18, 0x19, 0x1A,
+                    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
                     0x28, 0x29, 0x2A, 0x2B, 0x2C,
                     0x30, 0x31, 0xFF}
         enum_values = {int(m) for m in Opcode}
@@ -637,17 +1123,17 @@ class TestAGCStatusParsing(unittest.TestCase):
         self.assertEqual(sr.agc_saturation_count, 255)
         self.assertEqual(sr.agc_enable, 1)
 
-    def test_agc_and_range_mode_coexist(self):
-        """AGC fields and range_mode occupy the same word without conflict."""
+    def test_agc_fields_coexist_with_mismatch(self):
+        """AGC fields and chirps_mismatch occupy the same word without conflict."""
         raw = self._make_status_packet(agc_gain=5, agc_peak=128,
                                        agc_sat=42, agc_enable=1,
-                                       range_mode=2)
+                                       chirps_mismatch=1)
         sr = RadarProtocol.parse_status_packet(raw)
         self.assertEqual(sr.agc_current_gain, 5)
         self.assertEqual(sr.agc_peak_magnitude, 128)
         self.assertEqual(sr.agc_saturation_count, 42)
         self.assertEqual(sr.agc_enable, 1)
-        self.assertEqual(sr.range_mode, 2)
+        self.assertEqual(sr.chirps_mismatch, 1)
 
 
 class TestAGCStatusResponseDefaults(unittest.TestCase):

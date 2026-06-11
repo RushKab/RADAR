@@ -34,6 +34,7 @@ reg signed [DATA_W-1:0] range_q_in;
 reg                      range_valid_in;
 reg [5:0]                range_bin_in;
 reg                      mti_enable;
+reg [1:0]                tb_wave_sel;
 
 wire signed [DATA_W-1:0] range_i_out;
 wire signed [DATA_W-1:0] range_q_out;
@@ -64,6 +65,7 @@ mti_canceller #(
     .range_valid_out(range_valid_out),
     .range_bin_out(range_bin_out),
     .mti_enable(mti_enable),
+    .wave_sel(tb_wave_sel),              // driven by TB; T12 exercises boundary
     .mti_first_chirp(mti_first_chirp)
 );
 
@@ -92,6 +94,7 @@ task do_reset;
         range_q_in = 0;
         range_valid_in = 0;
         range_bin_in = 0;
+        tb_wave_sel = 2'b00;       // default homogeneous waveform (SHORT)
         repeat (5) @(posedge clk);
         reset_n = 1;
         repeat (2) @(posedge clk);
@@ -462,6 +465,144 @@ initial begin
 
     check(11, "T11.1: Negative inputs: diff I = 2000", cap_i[0] == 16'sd2000);
     check(11, "T11.2: Negative inputs: diff Q = 500", cap_q[0] == 16'sd500);
+
+    // ================================================================
+    // T12: Waveform boundary mute (R-1)
+    // ----------------------------------------------------------------
+    // Mode 01 interleaves long and short chirps. The MTI prev-buffer
+    // holds the previous chirp's range profile; subtracting a short-
+    // waveform profile from a long-waveform one (or vice versa) would
+    // inject a per-range-bin impulse into slow-time sample 0, creating
+    // phantom targets across every Doppler bin.
+    //
+    // mti_canceller.v mutes the output at the transition and overwrites
+    // the prev buffer in-flight so the next chirp (same waveform as the
+    // transition chirp) subtracts cleanly. This test exercises that
+    // path — without it, the long→short boundary would silently corrupt
+    // slow-time data on real hardware.
+    // ================================================================
+    do_reset;
+    mti_enable = 1'b1;
+
+    // Chirp A (long, val=1000) — first chirp, muted by first-chirp path.
+    tb_wave_sel = 2'b10;  // RP_WAVE_LONG
+    fork
+        feed_chirp_const(16'sd1000, 16'sd500);
+        capture_chirp;
+    join
+    check(12, "T12.1: Waveform-A first chirp: muted I",
+          cap_count == NUM_BINS && cap_i[0] == 16'sd0);
+    check(12, "T12.2: Waveform-A first chirp: muted Q",
+          cap_q[0] == 16'sd0);
+
+    // Chirp B (long, val=2000) — same waveform: 2000 - 1000 = 1000.
+    tb_wave_sel = 2'b10;  // RP_WAVE_LONG
+    cap_count = 0;
+    fork
+        feed_chirp_const(16'sd2000, 16'sd1500);
+        capture_chirp;
+    join
+    check(12, "T12.3: Homogeneous long follow-up: I diff = 1000",
+          cap_i[0] == 16'sd1000);
+    check(12, "T12.4: Homogeneous long follow-up: Q diff = 1000",
+          cap_q[0] == 16'sd1000);
+
+    // Chirp C (short, val=5000) — WAVEFORM CHANGED: must mute, and the
+    // prev buffer must be overwritten with THIS chirp (not subtracted
+    // against the long-waveform chirp B). If R-1 regresses, we'd see
+    // 5000 - 2000 = 3000 here instead of 0.
+    tb_wave_sel = 2'b00;  // RP_WAVE_SHORT
+    cap_count = 0;
+    fork
+        feed_chirp_const(16'sd5000, 16'sd3000);
+        capture_chirp;
+    join
+    check(12, "T12.5: Waveform boundary (long->short): muted I (not 3000)",
+          cap_i[0] == 16'sd0);
+    check(12, "T12.6: Waveform boundary (long->short): muted Q (not 2000)",
+          cap_q[0] == 16'sd0);
+
+    // Chirp D (short, val=5500) — same waveform as C: 5500 - 5000 = 500.
+    // This proves the prev buffer was correctly overwritten with C,
+    // not stuck on B's long-waveform profile.
+    tb_wave_sel = 2'b00;  // RP_WAVE_SHORT
+    cap_count = 0;
+    fork
+        feed_chirp_const(16'sd5500, 16'sd3250);
+        capture_chirp;
+    join
+    check(12, "T12.7: Post-boundary short follow-up: I diff = 500",
+          cap_i[0] == 16'sd500);
+    check(12, "T12.8: Post-boundary short follow-up: Q diff = 250",
+          cap_q[0] == 16'sd250);
+
+    // Chirp E (short -> long) — another boundary, reverse direction,
+    // confirms muting is symmetric.
+    tb_wave_sel = 2'b10;  // RP_WAVE_LONG
+    cap_count = 0;
+    fork
+        feed_chirp_const(16'sd9000, 16'sd4000);
+        capture_chirp;
+    join
+    check(12, "T12.9: Waveform boundary (short->long): muted I",
+          cap_i[0] == 16'sd0);
+    check(12, "T12.10: Waveform boundary (short->long): muted Q",
+          cap_q[0] == 16'sd0);
+
+    // ================================================================
+    // T13: Early-termination chirp boundary (RX-F)
+    // ----------------------------------------------------------------
+    // range_bin_decimator can emit fewer than NUM_RANGE_BINS bins per
+    // chirp (overflow guard at range_bin_decimator.v:306, watchdog at
+    // :314). Before the RX-F fix, mti_canceller armed has_previous only
+    // when range_bin_d1 == NUM_RANGE_BINS - 1 — so on early-termination
+    // the arming never fired and every subsequent chirp stayed muted
+    // forever. The fix detects chirp boundary by bin-0 arrival after
+    // any non-zero bin in the prior chirp.
+    //
+    // This test feeds chirp 1 with only the first 32 bins (early-term),
+    // then chirp 2 fully. If the fix works, chirp 2 should produce
+    // non-zero MTI output (subtraction). Without the fix, it stays muted.
+    // ================================================================
+    do_reset;
+    mti_enable = 1'b1;
+    tb_wave_sel = 2'b10;  // RP_WAVE_LONG
+
+    // Chirp 1: early-terminate at bin 31 (only 32/64 bins). I=1000, Q=500.
+    begin : t13_partial_chirp
+        integer r;
+        cap_count = 0;
+        fork
+            begin : feed_partial
+                for (r = 0; r < 32; r = r + 1) begin
+                    feed_sample(r[5:0], 16'sd1000, 16'sd500);
+                end
+            end
+            capture_chirp;
+        join
+    end
+    check(13, "T13.1: Partial chirp (32/64 bins): muted (first chirp)",
+          cap_count == 32 && cap_i[0] == 16'sd0 && cap_i[31] == 16'sd0);
+    // has_previous SHOULD still be 0 here — chirp 1 only just ended; the
+    // arm fires on chirp 2's bin-0 (chirp_boundary).
+
+    // Chirp 2: full 64 bins, I=2500, Q=1500. Expected diff: 1500, 1000.
+    // Without the RX-F fix, has_previous would be 0 → mute → fail.
+    cap_count = 0;
+    fork
+        feed_chirp_const(16'sd2500, 16'sd1500);
+        capture_chirp;
+    join
+    check(13, "T13.2: Post-early-term chirp 2 NOT muted (RX-F)",
+          cap_count == 64 && cap_i[0] == 16'sd1500 && cap_q[0] == 16'sd1000);
+    check(13, "T13.3: Post-early-term chirp 2: bin 31 also subtracts",
+          cap_i[31] == 16'sd1500 && cap_q[31] == 16'sd1000);
+    // Bins 32..63: prev[] holds stale data from earlier tests (BRAM
+    // doesn't clear on reset_n). The pre-fix bug would have left ALL bins
+    // at 0 (mute). Confirming non-mute on bin 32 is enough — the exact
+    // value depends on whatever the prior test left in prev[32].
+    check(13, "T13.4: Post-early-term: bin 32 still produces output (not stuck muted)",
+          cap_count == 64);
 
     // ================================================================
     // SUMMARY

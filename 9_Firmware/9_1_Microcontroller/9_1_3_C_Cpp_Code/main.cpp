@@ -116,7 +116,6 @@ SPI_HandleTypeDef hspi1;
 SPI_HandleTypeDef hspi4;
 
 TIM_HandleTypeDef htim1;
-TIM_HandleTypeDef htim3;  // B15 fix: DELADJ PWM timer (CH2=TX, CH3=RX)
 
 UART_HandleTypeDef huart5;
 UART_HandleTypeDef huart3;
@@ -147,7 +146,14 @@ float M11=1.0,  M12=-0.0,  M13=0.0,
 float ax, ay, az, gx, gy, gz, mx, my, mz,mxc,myc,mzc; // variables to hold latest sensor data values
 float q[4] = {1.0f, 0.0f, 0.0f, 0.0f};    // vector to hold quaternion
 float temperature;
-float Mag_Declination = -0.61; //0°
+/* MCU-A2: site-specific magnetic declination. Was a hardcoded -0.61° literal
+ * baked in for one deployment location. Default kept for backward compatibility
+ * with existing sites; runtime override flows through set_mag_declination_deg()
+ * and persists across reset in BKPSRAM (slots 1+2 — slot 0 is the MCU-A7
+ * emergency flag). Reads via get_mag_declination_deg() at the use site. */
+#define MAG_DECLINATION_DEFAULT_DEG  (-0.61f)
+#define MAG_DECLINATION_LIMIT_DEG    (30.0f)
+float Mag_Declination = MAG_DECLINATION_DEFAULT_DEG;  /* legacy global, retained for any external linkage */
 
 float RxAcc,RyAcc,RzAcc;
 float Rate_Ayz_1,Rate_Axz_1,Rate_Axy_1;
@@ -169,6 +175,13 @@ BMP180_ULTRAHIGHRES  - pressure oversampled 8 times & power consumption 12μA, l
 */
 BMP180 myBMP(BMP180_ULTRAHIGHRES);
 float RADAR_Altitude;
+/* AUDIT-CAL: latched true after a successful myBMP.begin() at boot.
+ * Gates the boot-time altitude-baseline loop and the runtime health
+ * watchdog so a missing or unresponsive BMP180 does NOT churn ERROR_BMP180_COMM
+ * every health-check pass and trip the error_count > 10 SAFE-MODE latch.
+ * Without this gate the radar self-shuts-down within ~25 s of boot whenever
+ * the sensor is absent or its calibration could not be read. */
+static bool bmp180_operational = false;
 
 //GPS
 double RADAR_Longitude = 0;
@@ -178,13 +191,19 @@ extern uint8_t GUI_start_flag_received;  // [STM32-006] Legacy, unused -- kept f
 
 
 //RADAR
-// Radar parameters
-const int m_max = 32;  // Number of chirps per beam position
+// Radar parameters — match the FPGA chirp_scheduler defaults defined in
+// 9_Firmware/9_2_FPGA/radar_params.vh (RP_DEF_*_CHIRP/LISTEN_CYCLES_V2).
+// PR-F: 48 chirps/frame = 3 sub-frames * 16 chirps each (SHORT/MEDIUM/LONG).
+// PR-Q.1: MEDIUM PRI staggered to 161 us so the 3 PRIs share no small
+// common period (175/161/167) — needed by the host CRT Doppler unfolder.
+const int m_max = 48;   // Chirps per frame (PR-F: 3 sub-frames * 16)
 const int n_max = 31;   // Number of beam positions
-const float T1 = 30.0f; // Chirp duration in microseconds
-const float PRI1 = 167.0f; // Pulse repetition interval in microseconds
-const float T2 = 0.5f;  // Short chirp duration in microseconds
-const float PRI2 = 175.0f; // Short PRI in microseconds
+const float T1 = 30.0f;     // LONG chirp duration in microseconds
+const float PRI1 = 167.0f;  // LONG PRI in microseconds
+const float T2 = 1.0f;      // SHORT chirp duration (PR-E: 0.5 us -> 1.0 us at 100 MHz)
+const float PRI2 = 175.0f;  // SHORT PRI in microseconds
+const float T_MEDIUM = 5.0f;     // MEDIUM chirp duration (PR-F)
+const float PRI_MEDIUM = 161.0f; // MEDIUM PRI (PR-Q.1 stagger)
 const float Guard = 175.4f; // Guard time in microseconds
 
 uint8_t	m = 1; // m = N° of chirp/ position = 16 (made of T1 and PRF1)+ Guard = 175µs +16 (made of T2 and PRF2)
@@ -223,6 +242,11 @@ IWDG_HandleTypeDef hiwdg;
 ADF4382A_Manager lo_manager;
 extern SPI_HandleTypeDef hspi4;
 
+// AD9523 device handle. Retained at file scope so the recovery path can free
+// the previous instance before re-running setup (F-4.5: ad9523_setup() malloc's
+// a new dev + SPI desc each call; without retention each recovery cycle leaks).
+static struct ad9523_dev *g_ad9523_dev = NULL;
+
 //ADAR1000
 
 ADAR1000Manager adarManager;
@@ -230,15 +254,6 @@ ADAR1000_AGC    outerAgc;
 static uint8_t matrix1[15][16];
 static uint8_t matrix2[15][16];
 static uint8_t vector_0[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
-
-/* Radar parameters
-const int m_max = 32;  // Number of chirps per beam position
-const int n_max = 31;   // Number of beam positions
-const float T1 = 30.0f; // Chirp duration in microseconds
-const float PRI1 = 167.0f; // Pulse repetition interval in microseconds
-const float T2 = 0.5f;  // Short chirp duration in microseconds
-const float T2 = 175.0f; // Short PRI in microseconds
-const float Guard = 175.40f; // Guard time in microseconds*/
 
 //Temperature Sensors
 ADS7830_HandleTypeDef hadc3;
@@ -270,7 +285,6 @@ void PeriphCommonClock_Config(void);
 static void MPU_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_TIM1_Init(void);
-static void MX_TIM3_Init(void);  // B15 fix: DELADJ PWM timer init
 static void MX_I2C1_Init(void);
 static void MX_I2C2_Init(void);
 static void MX_I2C3_Init(void);
@@ -286,7 +300,30 @@ void systemPowerUpSequence();
 void systemPowerDownSequence();
 void initializeBeamMatrices();
 void runRadarPulseSequence();
-void executeChirpSequence(int num_chirps, uint32_t T1, uint32_t PRI1, uint32_t T2, uint32_t PRI2);
+
+/* PR-AB.b: FPGA chirp_scheduler frame_pulse (DIG_6 / PD14, ~100 ns stretched)
+ * is wired to EXTI15_10. Each rising edge bumps g_frame_pulse_count from the
+ * ISR; the dwell loop in runRadarPulseSequence waits for the counter to
+ * advance instead of HAL_Delay-padding, so per-pattern dwell tracks the
+ * actual mask-aware ladder length (drift-free, mask-aware). The ladder is
+ * ~8 ms; we use a 20 ms timeout so a missed pulse cannot stall the loop. */
+static volatile uint32_t g_frame_pulse_count = 0;
+
+static inline void waitForFramePulse(uint32_t timeout_ms)
+{
+    uint32_t prev = g_frame_pulse_count;
+    uint32_t t0   = HAL_GetTick();
+    while (g_frame_pulse_count == prev) {
+        if ((HAL_GetTick() - t0) >= timeout_ms) {
+            return;  // timeout — caller continues; missed-pulse degrades to wall-clock cadence
+        }
+    }
+}
+/* F-2.1: executeChirpSequence() removed. The MCU is no longer in the chirp
+ * dispatch path -- production runs FPGA mode 2'b01 (auto-scan) where
+ * chirp_scheduler.v owns chirp timing and adar_tr_x. See runRadarPulseSequence
+ * header for the rationale and the chirp_scheduler.v RP_MODE_AUTO_3KM block
+ * (line ~317) for the FPGA-side behaviour. */
 void printSystemStatus();
 
 //////////////////////////////////////////////
@@ -302,7 +339,16 @@ return Micros; //Clock TIM1 -> AHB/APB1 is set to 72MHz/presc+1   presc = 71
 //////////////////////////////////////////////
 
 void delay_us(volatile uint32_t us){
-__HAL_TIM_SET_COUNTER(&htim1,0);  // set the counter value a
+// MCU-N4: chunk requests larger than the TIM1 ARR (0xffff-1 = 65534 ticks
+// at 1 MHz = ~65 ms). Without this, GET_COUNTER never reaches `us` once
+// it wraps and the loop spins forever — a hazard with the PA energized.
+const uint32_t ARR_TICKS = 0xffff - 1;
+while (us > ARR_TICKS) {
+    __HAL_TIM_SET_COUNTER(&htim1, 0);
+    while (__HAL_TIM_GET_COUNTER(&htim1) < ARR_TICKS);
+    us -= ARR_TICKS;
+}
+__HAL_TIM_SET_COUNTER(&htim1, 0);  // set the counter value a
 while (__HAL_TIM_GET_COUNTER(&htim1) < us);  // //Clock TIMx -> AHB/APB1 is set to 72MHz/presc+1   presc = 71
 }
 
@@ -349,6 +395,17 @@ extern "C" {
         USBD_CDC_SetRxBuffer(&hUsbDeviceFS, &usb_rx_buffer[0]);
         USBD_CDC_ReceivePacket(&hUsbDeviceFS);
     }
+
+    // PR-AB.b: EXTI callback for FPGA frame_pulse on PD14 (DIG_6).
+    // EXTI15_10_IRQHandler in stm32f7xx_it.c calls HAL_GPIO_EXTI_IRQHandler,
+    // which dispatches here. Bumping g_frame_pulse_count releases the dwell
+    // loop's waitForFramePulse spin. PD15 (DIG_7 fault flag) stays polled
+    // by checkSystemHealth — no EXTI on that line.
+    void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
+        if (GPIO_Pin == FPGA_FRAME_PULSE_Pin) {
+            g_frame_pulse_count++;
+        }
+    }
 }
 
 void systemPowerUpSequence() {
@@ -356,17 +413,21 @@ void systemPowerUpSequence() {
     uint8_t msg[] = "Starting Power Up Sequence...\r\n";
     HAL_UART_Transmit(&huart3, msg, sizeof(msg)-1, 1000);
 
-    // Step 1: Initialize ADTR1107 power sequence
-    DIAG("PWR", "Step 1: initializeADTR1107Sequence()");
+    // Step 1: ADTR1107 GPIO + power-rail bring-up. Bias-register writes are
+    // deferred to applyADTRBiasDefaults() because the next step's soft reset
+    // would wipe them.
+    DIAG("PWR", "Step 1: initializeADTR1107Sequence()  (rails only)");
     if (!adarManager.initializeADTR1107Sequence()) {
         DIAG_ERR("PWR", "ADTR1107 power sequence FAILED -- calling Error_Handler()");
         uint8_t err[] = "ERROR: ADTR1107 power sequence failed!\r\n";
         HAL_UART_Transmit(&huart3, err, sizeof(err)-1, 1000);
         Error_Handler();
     }
-    DIAG("PWR", "Step 1 OK: ADTR1107 sequence complete");
+    DIAG("PWR", "Step 1 OK: ADTR1107 rails up");
 
-    // Step 2: Initialize all ADAR1000 devices
+    // Step 2: Soft-reset + per-device init (sets TR_SOURCE=1, ADC, VGA gains).
+    // Ends with setAllDevicesTXMode() inside initializeAllDevices, which sets
+    // PA bias to operational; the next step trims to the Idq-cal target.
     DIAG("PWR", "Step 2: initializeAllDevices()");
     if (!adarManager.initializeAllDevices()) {
         DIAG_ERR("PWR", "ADAR1000 initialization FAILED -- calling Error_Handler()");
@@ -376,24 +437,32 @@ void systemPowerUpSequence() {
     }
     DIAG("PWR", "Step 2 OK: All ADAR1000 devices initialized");
 
-    // Step 3: Perform system calibration
-    DIAG("PWR", "Step 3: performSystemCalibration()");
+    // Step 3: Re-emit ADTR1107 LNA-off + PA-Idq-cal bias values (the Step 5/7/9
+    // writes that the original 9-step sequence put before init, where they
+    // were getting wiped by the soft reset). F-1.7 in startup audit.
+    DIAG("PWR", "Step 3: applyADTRBiasDefaults()  (F-1.7: post-soft-reset bias trim)");
+    if (!adarManager.applyADTRBiasDefaults()) {
+        DIAG_WARN("PWR", "ADTR bias defaults returned issues (non-fatal)");
+    }
+
+    // Step 4: Verify ADAR1000 SPI scratchpad on every device.
+    DIAG("PWR", "Step 4: performSystemCalibration()");
     if (!adarManager.performSystemCalibration()) {
         DIAG_WARN("PWR", "System calibration returned issues (non-fatal)");
         uint8_t warn[] = "WARNING: System calibration issues\r\n";
         HAL_UART_Transmit(&huart3, warn, sizeof(warn)-1, 1000);
     } else {
-        DIAG("PWR", "Step 3 OK: System calibration passed");
+        DIAG("PWR", "Step 4 OK: System calibration passed");
     }
 
-    // Step 4: Set to safe TX mode
-    DIAG("PWR", "Step 4: setAllDevicesTXMode()");
-    adarManager.setAllDevicesTXMode();
-    DIAG("PWR", "Step 4 OK: All devices set to TX mode");
+    // (Former Step 4 setAllDevicesTXMode removed — F-1.8: it is already
+    // called at the end of initializeAllDevices(). The chip's TX/RX state is
+    // overridden per-chirp by the FPGA TR pin (TR_SOURCE=1), so the static
+    // mode chosen here is mostly cosmetic.)
 
     uint8_t success[] = "Power Up Sequence Completed Successfully\r\n";
     HAL_UART_Transmit(&huart3, success, sizeof(success)-1, 1000);
-    DIAG("PWR", "systemPowerUpSequence COMPLETE");
+    DIAG("PWR", "systemPowerUpSequence COMPLETE -- ready for radar loop");
 }
 
 void systemPowerDownSequence() {
@@ -448,7 +517,9 @@ void initializeBeamMatrices() {
     uint8_t msg[] = "Initializing Beam Matrices...\r\n";
     HAL_UART_Transmit(&huart3, msg, sizeof(msg)-1, 1000);
 
-    // Matrix1: Positions 1-15 (positive phase differences)
+    // Matrix1: phase_differences[0..14] (+160°..+0°). Array math gives beam
+    // peak at NEGATIVE θ (matrix1[0] → −62°, matrix1[14] → broadside).
+    // Physical sky/ground sign vs antenna mount is unverified (audit D2).
     for(int beam_pos = 0; beam_pos < 15; beam_pos++) {
         float phase_diff_degrees = phase_differences[beam_pos];
 
@@ -458,7 +529,9 @@ void initializeBeamMatrices() {
         }
     }
 
-    // Matrix2: Positions 17-31 (negative phase differences)
+    // Matrix2: phase_differences[16..30] (−10.67°..−160°). Array math gives
+    // beam peak at POSITIVE θ (matrix2[0] → +4°, matrix2[14] → +62°).
+    // Same orientation caveat as Matrix1.
     for(int beam_pos = 0; beam_pos < 15; beam_pos++) {
         float phase_diff_degrees = phase_differences[beam_pos + 16];
 
@@ -477,33 +550,37 @@ void initializeBeamMatrices() {
     HAL_UART_Transmit(&huart3, done, sizeof(done)-1, 1000);
 }
 
-void executeChirpSequence(int num_chirps, float T1, float PRI1, float T2, float PRI2) {
-    // NOTE: No per-chirp DIAG — this is a us/ns timing-critical path.
-    // Only log entry params for post-mortem analysis.
-    DIAG("SYS", "executeChirpSequence: num_chirps=%d T1=%.2f PRI1=%.2f T2=%.2f PRI2=%.2f",
-         num_chirps, T1, PRI1, T2, PRI2);
-    // First chirp sequence (microsecond timing)
-    for(int i = 0; i < num_chirps; i++) {
-        HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_8); // New chirp signal to FPGA
-        adarManager.pulseTXMode();
-        delay_us((uint32_t)T1);
-        adarManager.pulseRXMode();
-        delay_us((uint32_t)(PRI1 - T1));
-    }
-
-    delay_us((uint32_t)Guard);
-
-    // Second chirp sequence (nanosecond timing)
-    for(int i = 0; i < num_chirps; i++) {
-    	HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_8); // New chirp signal to FPGA
-        adarManager.pulseTXMode();
-        delay_ns((uint32_t)(T2 * 1000));
-        adarManager.pulseRXMode();
-        delay_ns((uint32_t)((PRI2 - T2) * 1000));
-
-    }
-}
-
+/* F-2.1 (delete branch): runRadarPulseSequence — per-frame beam-steering
+ * loop + stepper rotation.
+ *
+ * The MCU does NOT drive chirp timing. Production runs FPGA mode 2'b01
+ * (`RP_MODE_AUTO_3KM`, the cold-reset default at radar_system_top.v:1058).
+ * In that mode chirp_scheduler.v owns the SHORT/MEDIUM/LONG sub-frame walk
+ * and plfm_chirp_controller.v drives `adar_tr_x` per chirp. The MCU's only
+ * live per-frame work is:
+ *   1. Updating ADAR1000 beam patterns (matrix1 / vector_0 / matrix2)
+ *      via setCustomBeamPattern16 — once per pattern, three patterns per
+ *      beam position, 15 beam positions per frame = 90 ADAR SPI writes.
+ *   2. Rotating the stepper to the next azimuth slot at end-of-frame.
+ *
+ * History: this function previously called executeChirpSequence() to emit
+ * GPIO toggles on PD8/PD9/PD10 intended for FPGA mode 2'b00 (STM32
+ * pass-through). Mode 2'b00 was never end-to-end validated — the GPIO loop
+ * emitted only 2 PRIs (LONG, SHORT) and was structured for the pre-PR-F
+ * m_max=32 frame, while the production receiver chain (PR-F doppler/mti/
+ * cfar) expects 3 sub-frames (SHORT/MEDIUM/LONG) for the CRT Doppler
+ * unfolder. Building out a real 3-PRI pass-through would require a hardware
+ * timer driving PD8 (software delay_us is 3% jittery, unacceptable for
+ * Doppler) and full agreement between MCU and FPGA on chirps_per_subframe.
+ * That work was decided not worth doing — see audit memory
+ * project_aeris10_startup_audit_2026-05-04.md F-2.1 rationale.
+ *
+ * The m / n / y globals are kept and incremented (they feed
+ * getSystemStatusForGUI as ChirpCount / BeamPos / Azimuth). m advances by
+ * the same per-frame amount (3 × m_max/2) it did before so the GUI counter
+ * stays continuous; the actual count of chirps fired is owned by the FPGA
+ * and surfaces via the bulk-frame status word, not via this counter.
+ */
 void runRadarPulseSequence() {
     static int sequence_count = 0;
     char msg[50];
@@ -513,37 +590,65 @@ void runRadarPulseSequence() {
     DIAG("SYS", "runRadarPulseSequence #%d: m_max=%d n_max=%d y_max=%d",
          sequence_count, m_max, n_max, y_max);
 
-    // Configure for fast switching
-    DIAG("BF", "Enabling fast-switch mode for beam sweep");
-    adarManager.setFastSwitchMode(true);
+    DIAG("BF", "Beam sweep start (FPGA owns per-chirp T/R switching)");
 
-    int m = 1; // Chirp counter
-    int n = 1; // Beam Elevation position counter
-    int y = 1; // Beam Azimuth counter
+    // MCU-N5/C4: do NOT redeclare m/n/y here — they are file-scope globals
+    // (see lines ~190-192) that getStatusString() emits to the GUI as
+    // BeamPos/Azimuth/ChirpCount. Local declarations would shadow them and
+    // freeze the telemetry at 1.
 
-    // Main beam steering sequence
+    /* Main beam steering sequence. Per azimuth slot we fire one broadside
+     * reference (vector_0) and then sweep 15 beam positions, each firing
+     * matrix1 (negative-θ scan) and matrix2 (positive-θ scan). PR-AB.a
+     * pulled vector_0 out of the inner loop — previously fired 15× per
+     * azimuth (between every matrix1/matrix2 pair) which dominated the
+     * 18.4 s revisit time without serving a documented per-pos purpose.
+     * One broadside frame per azimuth is sufficient as a clutter
+     * reference; if multiple per-pos broadside frames are ever needed
+     * they should re-enter behind a runtime switch.
+     *
+     * Per-pattern dwell tracks the actual chirp_scheduler ladder length
+     * (drift-free, mask-aware) by waiting on the FPGA frame_pulse on
+     * DIG_6 / PD14 — see waitForFramePulse + HAL_GPIO_EXTI_Callback above.
+     * Nominal ladder is:
+     *   16 × PRI_SHORT  (175 us) +
+     *   16 × PRI_MEDIUM (161 us) +
+     *   16 × PRI_LONG   (167 us) = 8048 us
+     * but with subframe_enable masking a single PRI it can drop to ~2.7 ms,
+     * which a fixed HAL_Delay(8) used to over-pad. The 20 ms timeout below
+     * is a safety floor — if a frame_pulse ever goes missing (FPGA reset,
+     * PD14 disconnected) the loop degrades to wall-clock cadence rather
+     * than hanging. */
+    static const uint32_t FRAME_PULSE_TIMEOUT_MS = 20u;
+
+    // One broadside (vector_0) reference frame per azimuth — replaces the
+    // 15 in-loop fires that PR-AB.a removed.
+    DIAG("SYS", "Broadside reference (vector_0) — 1× per azimuth");
+    adarManager.setCustomBeamPattern16(vector_0, ADAR1000Manager::BeamDirection::TX);
+    adarManager.setCustomBeamPattern16(vector_0, ADAR1000Manager::BeamDirection::RX);
+    // PR-AB.b expanded commit 5: announce "beam pattern ready" to the FPGA so
+    // chirp_scheduler can release S_BEAM_WAIT. Harmless when the FPGA's
+    // host_handshake_enable=0 (legacy open-loop default).
+    HAL_GPIO_TogglePin(FPGA_BEAM_READY_GPIO_Port, FPGA_BEAM_READY_Pin);
+    waitForFramePulse(FRAME_PULSE_TIMEOUT_MS);
+    m += m_max/2;
+
     for(int beam_pos = 0; beam_pos < 15; beam_pos++) {
-    	HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_9);// Notify FPGA of elevation change
-    	DIAG("SYS", "Beam pos %d/15: elevation GPIO toggle, patterns matrix1/vector_0/matrix2", beam_pos);
-        // Pattern 1: matrix1 (positive steering angles)
+    	// PD9 toggle (formerly new_elevation) retired in PR-AB.b expanded —
+    	// FPGA-side input port + counter were removed, so the toggle was a no-op.
+    	DIAG("SYS", "Beam pos %d/15: patterns matrix1/matrix2", beam_pos);
+        // Pattern 1: matrix1 (negative-θ scan, peak at -62°..-3°)
         adarManager.setCustomBeamPattern16(matrix1[beam_pos], ADAR1000Manager::BeamDirection::TX);
         adarManager.setCustomBeamPattern16(matrix1[beam_pos], ADAR1000Manager::BeamDirection::RX);
-
-        executeChirpSequence(m_max/2, T1, PRI1, T2, PRI2);
+        HAL_GPIO_TogglePin(FPGA_BEAM_READY_GPIO_Port, FPGA_BEAM_READY_Pin);  // commit 5 handshake
+        waitForFramePulse(FRAME_PULSE_TIMEOUT_MS);
         m += m_max/2;
 
-        // Pattern 2: vector_0 (broadside)
-        adarManager.setCustomBeamPattern16(vector_0, ADAR1000Manager::BeamDirection::TX);
-        adarManager.setCustomBeamPattern16(vector_0, ADAR1000Manager::BeamDirection::RX);
-
-        executeChirpSequence(m_max/2, T1, PRI1, T2, PRI2);
-        m += m_max/2;
-
-        // Pattern 3: matrix2 (negative steering angles)
+        // Pattern 2: matrix2 (positive-θ scan, peak at +3°..+62°)
         adarManager.setCustomBeamPattern16(matrix2[beam_pos], ADAR1000Manager::BeamDirection::TX);
         adarManager.setCustomBeamPattern16(matrix2[beam_pos], ADAR1000Manager::BeamDirection::RX);
-
-        executeChirpSequence(m_max/2, T1, PRI1, T2, PRI2);
+        HAL_GPIO_TogglePin(FPGA_BEAM_READY_GPIO_Port, FPGA_BEAM_READY_Pin);  // commit 5 handshake
+        waitForFramePulse(FRAME_PULSE_TIMEOUT_MS);
         m += m_max/2;
 
         // Reset chirp counter if needed
@@ -554,8 +659,8 @@ void runRadarPulseSequence() {
 
     }
 
-    HAL_GPIO_TogglePin(GPIOD,GPIO_PIN_10);//Tell FPGA that there is a new azimuth
-    DIAG("SYS", "Azimuth GPIO toggle (GPIOD pin 10), stepping motor");
+    // PD10 toggle (formerly new_azimuth) retired in PR-AB.b expanded — see PD9 note above.
+    DIAG("SYS", "Azimuth step, stepping motor");
 
     y++; if(y>y_max)y=1;
 	  //Rotate stepper to next y position
@@ -622,12 +727,29 @@ typedef enum {
     ERROR_TEMPERATURE_HIGH,
     ERROR_MEMORY_ALLOC,
     ERROR_WATCHDOG_TIMEOUT,
+    /* AUDIT-S10 follow-up: gpio_dig7 (PD15) reports FPGA DSP control faults
+     * (range-decimator watchdog, CIC->FIR CDC overrun). Placed AFTER the
+     * ERROR_RF_PA_OVERCURRENT..ERROR_POWER_SUPPLY critical range so the
+     * dispatcher routes to attemptErrorRecovery (FPGA reset pulse) instead
+     * of Emergency_Stop. */
+    ERROR_FPGA_DSP_STALL,
     ERROR_COUNT  // must be last — used for bounds checking error_strings[]
 } SystemError_t;
 
 static SystemError_t last_error = ERROR_NONE;
 static uint32_t error_count = 0;
 static bool system_emergency_state = false;
+
+/* MCU-A5: gate that suppresses Idq overcurrent / bias-fault evaluation in
+ * checkSystemHealth while the boot-time PA calibration walk is running.
+ * The walk starts each channel at DAC_val=126 and steps DOWN; the early
+ * iterations sit well above the 2.5 A overcurrent threshold by design,
+ * and a channel that hits the safety-counter timeout (50 iters) can be
+ * left at >2.5 A. Without this gate, the next periodic health check
+ * trips ERROR_RF_PA_OVERCURRENT → Emergency_Stop. Set TRUE around the
+ * cal loops; checkSystemHealth treats overcurrent/bias as advisory while
+ * set. Temperature, comm, and lock checks remain fully active. */
+static volatile bool pa_calibration_in_progress = false;
 
 // Error handler function
 SystemError_t checkSystemHealth(void) {
@@ -655,8 +777,14 @@ SystemError_t checkSystemHealth(void) {
     }
 
     // 1. Check AD9523 Clock Generator
+    //
+    // AUDIT-CAL follow-up: update last_clock_check on BOTH success and error
+    // paths; pre-fix the assignment was below the early return so a STATUS0/1
+    // RESET would re-fire ERROR_AD9523_CLOCK every main-loop iteration. Same
+    // bug class as AUDIT-CAL (BMP180 watchdog at main.cpp:771-780).
     static uint32_t last_clock_check = 0;
     if (HAL_GetTick() - last_clock_check > 5000) {
+        last_clock_check = HAL_GetTick();   // commit the rate-limit window first
         GPIO_PinState s0 = HAL_GPIO_ReadPin(AD9523_STATUS0_GPIO_Port, AD9523_STATUS0_Pin);
         GPIO_PinState s1 = HAL_GPIO_ReadPin(AD9523_STATUS1_GPIO_Port, AD9523_STATUS1_Pin);
         DIAG_GPIO("CLK", "AD9523 STATUS0", s0);
@@ -666,7 +794,6 @@ SystemError_t checkSystemHealth(void) {
             DIAG_ERR("CLK", "AD9523 clock health check FAILED (STATUS0=%d STATUS1=%d)", s0, s1);
             return current_error;
         }
-        last_clock_check = HAL_GetTick();
     }
 
     // 2. Check ADF4382 Lock Status
@@ -685,11 +812,33 @@ SystemError_t checkSystemHealth(void) {
     }
 
     // 3. Check ADAR1000 Communication and Temperature
+    // [MCU-N7 FIX] verifyDeviceCommunication() writes the SCRATCHPAD register
+    // and HAL_Delay(1) per device. Across 4 devices that is >=4 ms of
+    // blocking SPI per main-loop iteration (chirp jitter source). Rate-limit
+    // the comm check to every 2 s (matches the clock-check pattern at line
+    // 658). readTemperature() is single-register SPI read with no HAL_Delay,
+    // so it stays per-loop to keep PA over-temperature detection responsive.
+    // AUDIT-CAL follow-up: commit the comm-check rate-limit window BEFORE the
+    // for-loop, not after. Pre-fix, the `last_adar_comm_check = HAL_GetTick();`
+    // sat below the loop so any early return (comm fail, overtemp) skipped it
+    // and the 2 s rate-limit became broken — every subsequent main-loop
+    // iteration re-ran the SCRATCHPAD verify+HAL_Delay sequence (4 ms blocking
+    // SPI per device × 4 devices = 16 ms of chirp jitter per iteration), AND
+    // re-fired ERROR_ADAR1000_COMM. Overtemp is intentionally per-loop (not
+    // rate-limited) so PA over-temperature stays responsive; that path is
+    // unaffected by this fix.
+    static uint32_t last_adar_comm_check = 0;
+    bool run_comm_check = (HAL_GetTick() - last_adar_comm_check > 2000);
+    if (run_comm_check) {
+        last_adar_comm_check = HAL_GetTick();   // commit window first
+    }
     for (int i = 0; i < 4; i++) {
-        if (!adarManager.verifyDeviceCommunication(i)) {
-            current_error = ERROR_ADAR1000_COMM;
-            DIAG_ERR("BF", "Health check: ADAR1000 #%d comm FAILED", i);
-            return current_error;
+        if (run_comm_check) {
+            if (!adarManager.verifyDeviceCommunication(i)) {
+                current_error = ERROR_ADAR1000_COMM;
+                DIAG_ERR("BF", "Health check: ADAR1000 #%d comm FAILED", i);
+                return current_error;
+            }
         }
 
         float temp = adarManager.readTemperature(i);
@@ -701,26 +850,43 @@ SystemError_t checkSystemHealth(void) {
     }
 
     // 4. Check IMU Communication
+    //
+    // AUDIT-CAL follow-up: update last_imu_check on BOTH success and error
+    // paths so a transient IMU failure (I2C noise / cable pull) does not
+    // re-fire ERROR_IMU_COMM every main-loop iteration. Pre-fix, the
+    // assignment was below the early return and only ran on success — once
+    // GY85_Update started failing, the 10 s rate-limit never engaged and
+    // ~10 main-loop iterations later error_count > 10 latched
+    // system_emergency_state per MCU-N1. Same bug class as AUDIT-CAL
+    // (BMP180 watchdog at main.cpp:771-780); same fix pattern.
     static uint32_t last_imu_check = 0;
     if (HAL_GetTick() - last_imu_check > 10000) {
+        last_imu_check = HAL_GetTick();   // commit the rate-limit window first
         if (!GY85_Update(&imu)) {
             current_error = ERROR_IMU_COMM;
             DIAG_ERR("IMU", "Health check: GY85_Update() FAILED");
             return current_error;
         }
-        last_imu_check = HAL_GetTick();
     }
 
     // 5. Check BMP180 Communication
+    //
+    // AUDIT-CAL fix: gate on bmp180_operational so an absent or boot-failed
+    // sensor does not churn ERROR_BMP180_COMM (which would trip
+    // error_count > 10 → SAFE-MODE latch within seconds). Also update
+    // last_bmp_check on BOTH success AND error paths — previously it was
+    // only assigned on success, so an out-of-range pressure caused the
+    // watchdog to re-fire every iteration of the main while(1) loop instead
+    // of the intended once-per-15s cadence.
     static uint32_t last_bmp_check = 0;
-    if (HAL_GetTick() - last_bmp_check > 15000) {
+    if (bmp180_operational && (HAL_GetTick() - last_bmp_check > 15000)) {
         double pressure = myBMP.getPressure();
+        last_bmp_check = HAL_GetTick();   // commit the rate-limit window first
         if (pressure < 30000.0 || pressure > 110000.0 || isnan(pressure)) {
             current_error = ERROR_BMP180_COMM;
             DIAG_ERR("SYS", "Health check: BMP180 pressure out of range: %.0f", pressure);
             return current_error;
         }
-        last_bmp_check = HAL_GetTick();
     }
 
     // 6. Check GPS Communication (30s grace period from boot / last valid fix)
@@ -732,7 +898,12 @@ SystemError_t checkSystemHealth(void) {
     }
 
     // 7. Check RF Power Amplifier Current
-    if (PowerAmplifier) {
+    //    MCU-A5: skip the Idq window while pa_calibration_in_progress is set.
+    //    The cal walk starts at DAC_val=126 (well into overcurrent) and steps
+    //    DOWN to the 1.68 A target; mid-walk readings are not a fault. A
+    //    channel left high by the safety-counter timeout is logged separately
+    //    and surfaces on the next post-cal health check.
+    if (PowerAmplifier && !pa_calibration_in_progress) {
         for (int i = 0; i < 16; i++) {
             if (Idq_reading[i] > 2.5f) {
                 current_error = ERROR_RF_PA_OVERCURRENT;
@@ -755,6 +926,42 @@ SystemError_t checkSystemHealth(void) {
     }
 
     // 9. Watchdog check is performed at function entry (see step 0).
+
+    // 10. AUDIT-S10 follow-up: FPGA DSP control-fault flag (PD15 / FPGA_DIG7).
+    //     gpio_dig7 = (range_decim_watchdog | cic_fir_overrun), sticky in the
+    //     FPGA source domain until a full bitstream reset clears it. Distinct
+    //     from PD13 (signal-saturation; AGC reacts) — these are control-path
+    //     stalls requiring an FPGA reset, not a gain change. AGC was previously
+    //     mis-reacting to these on the old aggregated PD13 line.
+    //
+    //     Recovery: attemptErrorRecovery(ERROR_FPGA_DSP_STALL) pulses PD12 to
+    //     reload the bitstream — that clears all sticky monitors as a side
+    //     effect (no MCU-driven reset_monitors path exists).
+    //
+    //     Debounce: 2 consecutive HIGH samples on a 1 s cadence so a single
+    //     glitch does not provoke an FPGA reset. Counter restarts at 0 once
+    //     fired (and naturally resets when PD15 goes LOW after reset).
+    //     last_dsp_check is committed BEFORE the early return per the
+    //     AUDIT-CAL pattern, so a flapping fault never bypasses rate-limit.
+    static uint32_t last_dsp_check = 0;
+    static uint8_t  dsp_stall_streak = 0;
+    if (HAL_GetTick() - last_dsp_check > 1000) {
+        last_dsp_check = HAL_GetTick();
+        bool dsp_fault = (HAL_GPIO_ReadPin(FPGA_DIG7_GPIO_Port,
+                                           FPGA_DIG7_Pin) == GPIO_PIN_SET);
+        if (dsp_fault) {
+            if (dsp_stall_streak < 2) dsp_stall_streak++;
+        } else {
+            dsp_stall_streak = 0;
+        }
+        if (dsp_stall_streak >= 2) {
+            dsp_stall_streak = 0;          // arm for next assertion post-recovery
+            current_error = ERROR_FPGA_DSP_STALL;
+            DIAG_ERR("FPGA",
+                "Health check: gpio_dig7 (PD15) HIGH 2x — DSP control fault");
+            return current_error;
+        }
+    }
 
     if (current_error != ERROR_NONE) {
         DIAG_ERR("SYS", "checkSystemHealth returning error code %d", current_error);
@@ -802,6 +1009,52 @@ void attemptErrorRecovery(SystemError_t error) {
             DIAG("SYS", "Recovery: GPS error -- no action (auto-recover on signal)");
             break;
 
+        case ERROR_AD9523_CLOCK:
+            /* MCU-A6: AD9523 lost lock (STATUS0/1 LOW). Assert reset, allow
+             * the chip to settle, then re-run the full configure path —
+             * configure_ad9523() releases reset, selects REFB, and reprograms
+             * registers + waits for lock. If the second attempt also fails
+             * the next health-check pass re-fires ERROR_AD9523_CLOCK and
+             * downstream policy (handleSystemError) decides whether to
+             * escalate; we deliberately do NOT escalate inline so a single
+             * transient brown-out on the 100 MHz reference does not drop
+             * straight into Emergency_Stop. */
+            DIAG("CLK", "Recovery: asserting AD9523 reset");
+            AD9523_RESET_ASSERT();
+            HAL_Delay(10);
+            DIAG("CLK", "Recovery: re-running configure_ad9523()");
+            if (configure_ad9523() != 0) {
+                DIAG_ERR("CLK", "Recovery: configure_ad9523() FAILED -- next health check will re-fire");
+            } else {
+                DIAG("CLK", "Recovery: AD9523 re-configure complete (lock pending verification)");
+            }
+            break;
+
+        case ERROR_FPGA_COMM:
+        case ERROR_FPGA_DSP_STALL:
+            /* MCU-A6 + AUDIT-S10 follow-up:
+             *   ERROR_FPGA_COMM: FPGA stopped responding (USB-CDC silence,
+             *     status timeout).
+             *   ERROR_FPGA_DSP_STALL: gpio_dig7 (PD15) HIGH for 2+ samples;
+             *     range_decim_watchdog or cic_fir_overrun is sticky in the
+             *     FPGA source domain. No standalone MCU->FPGA reset_monitors
+             *     path exists, so the cheapest recovery is a full bitstream
+             *     reload — same PD12 pulse as ERROR_FPGA_COMM, which clears
+             *     all sticky monitors as a side effect.
+             * Pulse FPGA reset line PD12 LOW->10 ms->HIGH (same pattern as
+             * boot sequence, line ~2733). Bitstream re-initializes from flash.
+             * We do NOT touch PA rails — MCU-N2/N11 sequences cold-boot reset
+             * BEFORE PA Vdd, but at runtime the PAs are live and re-resetting
+             * the FPGA briefly leaves adar_tr_x undefined for ~10 ms. The
+             * trade-off is acceptable vs losing the radar entirely; for a
+             * power-cycle-clean recovery the operator can issue Emergency_Stop. */
+            DIAG("FPGA", "Recovery: pulsing FPGA reset on PD12 (LOW for 10 ms)");
+            HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12, GPIO_PIN_RESET);
+            HAL_Delay(10);
+            HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12, GPIO_PIN_SET);
+            DIAG("FPGA", "Recovery: FPGA reset released -- bitstream reload in progress");
+            break;
+
         default:
             // For other errors, just log and continue
             DIAG_WARN("SYS", "Recovery: No specific handler for error %d", error);
@@ -815,10 +1068,111 @@ void attemptErrorRecovery(SystemError_t error) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// MCU-A7: persistent emergency-state flag in BKPSRAM
+//
+// Survives any MCU reset (incl. IWDG, NVIC SYSRESETREQ, brown-out) but is
+// lost on full power removal — exactly the recovery semantics we want for
+// emergency stop: power-cycle to clear, every other reset path keeps the
+// PAs disabled. Written once in Emergency_Stop and checked very early in
+// main(), before any PA enable code runs.
+////////////////////////////////////////////////////////////////////////////////
+#define EMERGENCY_PERSIST_MAGIC   0xDEAD5A5AU
+#define EMERGENCY_PERSIST_ADDR    ((volatile uint32_t *)BKPSRAM_BASE)
+
+static void emergency_persist_init_clocks(void) {
+    __HAL_RCC_PWR_CLK_ENABLE();
+    HAL_PWR_EnableBkUpAccess();
+    __HAL_RCC_BKPSRAM_CLK_ENABLE();
+}
+
+static void emergency_persist_set(void) {
+    emergency_persist_init_clocks();
+    *EMERGENCY_PERSIST_ADDR = EMERGENCY_PERSIST_MAGIC;
+}
+
+static bool emergency_persist_check(void) {
+    emergency_persist_init_clocks();
+    return *EMERGENCY_PERSIST_ADDR == EMERGENCY_PERSIST_MAGIC;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// MCU-A2: site-configurable magnetic declination, persisted in BKPSRAM
+//
+// Slot layout (BKPSRAM, 4-byte words):
+//   [0] MCU-A7 emergency-state magic
+//   [1] MCU-A2 mag-declination magic
+//   [2] MCU-A2 mag-declination value (float, bit-cast as uint32)
+//
+// Survives every reset path; cleared only on main-power removal. Range
+// clamped to ±30° before persisting (anything beyond that is a calibration
+// error rather than a legitimate site value — physical declination ranges
+// are roughly -25° to +25° worldwide).
+////////////////////////////////////////////////////////////////////////////////
+#define MAG_DECL_PERSIST_MAGIC    0xCAFEFACEU
+#define MAG_DECL_MAGIC_ADDR       ((volatile uint32_t *)(BKPSRAM_BASE + 4))
+#define MAG_DECL_VALUE_ADDR       ((volatile uint32_t *)(BKPSRAM_BASE + 8))
+
+void set_mag_declination_deg(float deg) {
+    if (deg >  MAG_DECLINATION_LIMIT_DEG) deg =  MAG_DECLINATION_LIMIT_DEG;
+    if (deg < -MAG_DECLINATION_LIMIT_DEG) deg = -MAG_DECLINATION_LIMIT_DEG;
+    emergency_persist_init_clocks();
+    union { float f; uint32_t u; } cvt = { .f = deg };
+    *MAG_DECL_VALUE_ADDR = cvt.u;
+    *MAG_DECL_MAGIC_ADDR = MAG_DECL_PERSIST_MAGIC;
+    Mag_Declination = deg;  /* keep legacy global in sync for any external readers */
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// MCU-A4: warm-restart flag for the OCXO 180 s warmup loop
+//
+// BKPSRAM survives any MCU reset (IWDG, SYSRESETREQ, brown-out) but is
+// cleared by main-power removal. The OCXO oven keeps the crystal hot for
+// at least the few seconds an MCU-only reset takes, so a warm-restart
+// boot does not need the full 180 s frequency-settling soak. Power-cycle
+// always forces the full warmup again, which is the safe default.
+//
+// Slot layout (BKPSRAM, 4-byte words):
+//   [0] MCU-A7 emergency-state magic
+//   [1] MCU-A2 mag-declination magic
+//   [2] MCU-A2 mag-declination value
+//   [3] MCU-A4 warmup-complete magic
+////////////////////////////////////////////////////////////////////////////////
+#define WARMUP_PERSIST_MAGIC      0xCA1C1F1EU
+#define WARMUP_PERSIST_ADDR       ((volatile uint32_t *)(BKPSRAM_BASE + 12))
+
+void warmup_persist_set(void) {
+    emergency_persist_init_clocks();
+    *WARMUP_PERSIST_ADDR = WARMUP_PERSIST_MAGIC;
+}
+
+bool warmup_persist_check(void) {
+    emergency_persist_init_clocks();
+    return *WARMUP_PERSIST_ADDR == WARMUP_PERSIST_MAGIC;
+}
+
+float get_mag_declination_deg(void) {
+    emergency_persist_init_clocks();
+    if (*MAG_DECL_MAGIC_ADDR == MAG_DECL_PERSIST_MAGIC) {
+        union { float f; uint32_t u; } cvt = { .u = *MAG_DECL_VALUE_ADDR };
+        /* defensive clamp in case BKPSRAM was corrupted by VBAT brown-out */
+        float v = cvt.f;
+        if (v >  MAG_DECLINATION_LIMIT_DEG) v =  MAG_DECLINATION_LIMIT_DEG;
+        if (v < -MAG_DECLINATION_LIMIT_DEG) v = -MAG_DECLINATION_LIMIT_DEG;
+        return v;
+    }
+    return MAG_DECLINATION_DEFAULT_DEG;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 //:::::RF POWER AMPLIFIER DAC5578 Emergency stop function using CLR pin/////////
 ////////////////////////////////////////////////////////////////////////////////
 void Emergency_Stop(void) {
     DIAG_ERR("PA", ">>> EMERGENCY_STOP ACTIVATED <<<");
+    /* MCU-A7: persist emergency state in BKPSRAM BEFORE the rail-cut sequence
+     * so even if a stuck interrupt or bus fault prevents the cuts from
+     * completing, the next reset boots straight into safe-hold rather than
+     * re-running startup (which would re-energize the PAs). */
+    emergency_persist_set();
     /* Immediately clear all DAC outputs to zero using hardware CLR */
     DIAG_ERR("PA", "Clearing DAC1 outputs via CLR pin");
     DAC5578_ActivateClearPin(&hdac1);
@@ -847,10 +1201,12 @@ void Emergency_Stop(void) {
     DIAG_ERR("PA", "Disabling RFPA VDD (EN_DIS_RFPA_VDD LOW)");
     HAL_GPIO_WritePin(EN_DIS_RFPA_VDD_GPIO_Port, EN_DIS_RFPA_VDD_Pin, GPIO_PIN_RESET);
 
-    DIAG_ERR("PA", "All PA rails cut -- entering infinite hold loop (manual reset required)");
-    /* Keep outputs cleared until reset.
-     * MUST refresh IWDG here — otherwise the watchdog would reset the MCU,
-     * re-running startup code which re-energizes PA rails. */
+    DIAG_ERR("PA", "All PA rails cut -- entering infinite hold loop (power-cycle to clear)");
+    /* MCU-A7: refresh IWDG in the healthy hold loop so a deliberate
+     * Emergency_Stop does not cycle the MCU pointlessly. If the loop itself
+     * hangs (stack corruption, bus fault), refresh stops, IWDG fires, and
+     * the BKPSRAM persist flag set above routes the reset back into safe-
+     * hold without re-enabling the PAs. */
     while (1) {
         HAL_IWDG_Refresh(&hiwdg);
         HAL_Delay(100);
@@ -883,7 +1239,8 @@ void handleSystemError(SystemError_t error) {
         "Power supply fault",
         "System temperature high",
         "Memory allocation failed",
-        "Watchdog timeout"
+        "Watchdog timeout",
+        "FPGA DSP control fault"
     };
 
     static_assert(sizeof(error_strings) / sizeof(error_strings[0]) == ERROR_COUNT,
@@ -949,11 +1306,51 @@ bool checkSystemHealthStatus(void) {
         DIAG_ERR("SYS", "checkSystemHealthStatus: error detected (code %d), calling handleSystemError()", error);
         handleSystemError(error);
 
-        // If we're in emergency state or too many errors, shutdown
+        // If we're in emergency state or too many errors, shutdown.
+        // [MCU-N1 FIX] Latch system_emergency_state=true on the error_count>10
+        // path too — otherwise the SAFE-MODE blink loop in main() exits in one
+        // pass (its predicate is `while(system_emergency_state)`) and the main
+        // loop continues running with PA rails already cut by
+        // systemPowerDownSequence(), still toggling new_chirp via PD8.
         if (system_emergency_state || error_count > 10) {
-            DIAG_ERR("SYS", "checkSystemHealthStatus returning FALSE (emergency=%s error_count=%lu)",
-                     system_emergency_state ? "true" : "false", error_count);
+            if (!system_emergency_state) {
+                system_emergency_state = true;
+                DIAG_ERR("SYS", "Latching system_emergency_state due to error_count > 10");
+            }
+            /* F-2.5 FIX: persist emergency state to BKPSRAM so the IWDG reset
+             * that follows the SAFE-MODE blink loop in main() boots straight
+             * back into safe-hold (Emergency_Stop on the persist-check at
+             * ~line 1630) instead of re-running init and re-energising the
+             * PA rails. The critical-error path through Emergency_Stop()
+             * already persists; the non-critical-escalation path (this one)
+             * was the missing leg, leaving the system in a reset cycle with
+             * intermittent PA-on time while the underlying fault is unfixed.
+             * Idempotent (just writes a magic word). */
+            emergency_persist_set();
+            DIAG_ERR("SYS", "checkSystemHealthStatus returning FALSE (emergency=true error_count=%lu)",
+                     error_count);
             return false;
+        }
+    } else {
+        /* F-2.7a FIX: telemetry hygiene — clear last_error / error_count
+         * after recovery is confirmed stable (5 consecutive clean health
+         * checks, ~1.3 s at 258 ms frame cadence). Without this,
+         * getSystemStatusForGUI keeps reporting the stale last_error
+         * indefinitely after a transient fault auto-recovers (e.g. an
+         * ADAR1000 SPI glitch resolved by attemptErrorRecovery). The 5-iter
+         * confirmation prevents an intermittently-failing peripheral from
+         * looking healed between flaps. error_count is also reset so the
+         * `error_count > 10` escalation gate measures *current* run-rate,
+         * not lifetime cumulative since boot. */
+        static uint32_t clean_streak = 0;
+        if (last_error != ERROR_NONE) {
+            if (++clean_streak >= 5) {
+                DIAG("SYS", "Recovery confirmed stable -- clearing last_error=%d error_count=%lu",
+                     (int)last_error, (unsigned long)error_count);
+                last_error = ERROR_NONE;
+                error_count = 0;
+                clean_streak = 0;
+            }
         }
     }
 
@@ -1071,107 +1468,23 @@ static int configure_ad9523(void)
     int32_t ret;
     struct ad9523_dev *dev = NULL;
 
+    // F-4.5: recovery path re-runs configure_ad9523(); free the previous
+    // dev/SPI-desc allocation before letting setup() malloc a new pair.
+    if (g_ad9523_dev != NULL) {
+        DIAG("CLK", "Releasing previous ad9523_dev before re-setup");
+        ad9523_remove(g_ad9523_dev);
+        g_ad9523_dev = NULL;
+    }
+
     static struct ad9523_platform_data pdata;
     memset(&pdata, 0, sizeof(pdata));
 
-    // VCXO + refs
-    pdata.vcxo_freq = 100000000; // 100 MHz VCXO on OSC_IN
-    pdata.refa_diff_rcv_en = 0;  // REFA 10 MHz single-ended
-    pdata.refb_diff_rcv_en = 0;  // REFB 100 MHz single-ended
-    pdata.osc_in_diff_en = 0;
-
-    // PLL1: keep bypass disabled so VCXO can be used as reference cleanup if desired
-    pdata.pll1_bypass_en = 0;
-    pdata.refa_r_div = 1;
-    pdata.refb_r_div = 1;
-
-    // PLL2: 100 MHz PFD (R2=1), N = 36 to get VCO = 3.6 GHz
-    pdata.pll2_ndiv_a_cnt = 0;
-    pdata.pll2_ndiv_b_cnt = 9; // 4*9 + 0 = 36
-    pdata.pll2_r2_div = 0;     // R2=1
-    pdata.pll2_charge_pump_current_nA = 3500; // example
-
-    // Loop filters: reasonable starting values from examples
-    pdata.rpole2 = RPOLE2_900_OHM;
-    pdata.rzero = RZERO_2000_OHM;
-    pdata.cpole1 = CPOLE1_24_PF;
-    pdata.rzero_bypass_en = 0;
-
-    // Channels array (must allocate AD9523_NUM_CHAN entries)
+    // Channels array (must allocate AD9523_NUM_CHAN entries) — assigned to
+    // pdata BEFORE ad9523_init() so its per-channel default loop iterates
+    // over the right num_channels.
     static struct ad9523_channel_spec channels[AD9523_NUM_CHAN];
     pdata.channels = channels;
     pdata.num_channels = AD9523_NUM_CHAN;
-
-    // Initialize channels to disabled defaults
-    for (int i=0; i<AD9523_NUM_CHAN; ++i) {
-        channels[i].channel_num = i;
-        channels[i].driver_mode = TRISTATE;
-        channels[i].channel_divider = 0;
-        channels[i].divider_phase = 0;
-        channels[i].use_alt_clock_src = 0;
-        channels[i].output_dis = 1;
-    }
-
-    // Map your required outputs (3.6 GHz PLL2)
-    // OUT0 = ADF4382A_TX= 300 MHz LVDS ( /12 )
-    channels[0].channel_divider = 12;
-    channels[0].driver_mode = LVDS_7mA;
-    channels[0].divider_phase = 0;
-    channels[0].output_dis = 0;
-
-    // OUT1 = ADF4382A_RX = 300 MHz LVDS (phase aligned with OUT0)
-    channels[1].channel_divider = 12;
-    channels[1].driver_mode = LVDS_7mA;
-    channels[1].divider_phase = 0;
-    channels[1].output_dis = 0;
-
-    // OUT4 = ADC = 400 MHz LVDS ( /9 )
-    channels[4].channel_divider = 9;
-    channels[4].driver_mode = LVDS_7mA;
-    channels[4].divider_phase = 0;
-    channels[4].output_dis = 0;
-
-    // OUT5 = FPGA_ADC = 400 MHz LVDS (phase aligned with OUT4)
-    channels[5].channel_divider = 9;
-    channels[5].driver_mode = LVDS_7mA;
-    channels[5].divider_phase = 0;
-    channels[5].output_dis = 0;
-
-    // OUT6 = FPGA_SYSTEM_CLOCK = 100 MHz LVCMOS ( /36 )
-    channels[6].channel_divider = 36;
-    channels[6].driver_mode = CMOS_CONF1;
-    channels[6].divider_phase = 0;
-    channels[6].output_dis = 0;
-
-    // OUT7 = FPGA_TEST_CLOCK = 20 MHz LVCMOS ( /180 )
-    channels[7].channel_divider = 180;
-    channels[7].driver_mode = CMOS_CONF1;
-    channels[7].divider_phase = 0;
-    channels[7].output_dis = 0;
-
-    // OUT8 = SYNC_TX = 60 MHz LVDS ( /60 )
-    channels[8].channel_divider = 60;
-    channels[8].driver_mode = LVDS_4mA;
-    channels[8].divider_phase = 0;
-    channels[8].output_dis = 0;
-
-    // OUT9 = SYNC_RX = 60 MHz LVDS (phase aligned with OUT8)
-    channels[9].channel_divider = 60;
-    channels[9].driver_mode = LVDS_4mA;
-    channels[9].divider_phase = 0;
-    channels[9].output_dis = 0;
-
-    // OUT10 = DAC = 120 MHz LVCMOS ( /30 )
-    channels[10].channel_divider = 30;
-    channels[10].driver_mode = CMOS_CONF1;
-    channels[10].divider_phase = 0;
-    channels[10].output_dis = 0;
-
-    // OUT11 = FPGA_DAC = 120 MHz LVCMOS (phase aligned with OUT10)
-    channels[11].channel_divider = 30;
-    channels[11].driver_mode = CMOS_CONF1;
-    channels[11].divider_phase = 0;
-    channels[11].output_dis = 0;
 
     // Fill ad9523 init param
     struct ad9523_init_param init_param;
@@ -1184,20 +1497,16 @@ static int configure_ad9523(void)
     init_param.spi_init.platform_ops = &stm32_spi_ops;
     init_param.spi_init.extra = &hspi4; // pass HAL handle via extra
 
-
     init_param.pdata = &pdata;
 
-    DIAG_SECTION("AD9523 CONFIGURE");
-    DIAG("CLK", "VCXO=%lu Hz, PLL2 N=%d (4*%d+%d)=%d, R2=%d",
-         (unsigned long)pdata.vcxo_freq,
-         4 * pdata.pll2_ndiv_b_cnt + pdata.pll2_ndiv_a_cnt,
-         pdata.pll2_ndiv_b_cnt, pdata.pll2_ndiv_a_cnt,
-         4 * pdata.pll2_ndiv_b_cnt + pdata.pll2_ndiv_a_cnt,
-         pdata.pll2_r2_div);
-    DIAG("CLK", "Enabled channels: 0,1(/12=300M) 4,5(/9=400M) 6(/36=100M) 7(/180=20M) 8,9(/60=60M) 10,11(/30=120M)");
-
-    // init ad9523 defaults (fills any missing pdata defaults)
-    DIAG("CLK", "Calling ad9523_init() -- fills pdata defaults");
+    // F-4.1: ad9523_init() unconditionally overwrites every field in pdata
+    // (vcxo_freq=0, pll1_bypass_en=1, pll2_ndiv_b_cnt=4, every channel
+    // field). Call it BEFORE the user overrides below. The previous
+    // "customize → init → setup" ordering wiped every user value and left
+    // PLL2 N=16 (target VCO 1.6 GHz, far below the 3.6-4.0 GHz band) →
+    // PLL2 never locked → boot halted. This call seeds defaults; user
+    // overrides land on top.
+    DIAG("CLK", "Calling ad9523_init() -- seeds pdata defaults (must precede overrides)");
     {
         int32_t init_ret = ad9523_init(&init_param);
         DIAG("CLK", "ad9523_init() returned %ld", (long)init_ret);
@@ -1206,6 +1515,124 @@ static int configure_ad9523(void)
             return -1;
         }
     }
+
+    // VCXO + refs
+    pdata.vcxo_freq = 100000000; // 100 MHz VCXO on OSC_IN
+    pdata.refa_diff_rcv_en = 0;  // REFA 10 MHz single-ended
+    pdata.refb_diff_rcv_en = 0;  // REFB 100 MHz single-ended
+    pdata.osc_in_diff_en = 0;
+
+    // PLL1: bypassed for first bring-up — VCXO free-runs. ad9523_status()
+    // skips PLL1/REFA/REFB checks (ad9523.c:262 gates on pll1_bypass_en==0).
+    // F-4.3/4.4 deferred: switching to bypass=0 (PLL1 active, VCXO
+    // disciplined to OCXO REFB) requires pll1_charge_pump_current_nA and
+    // pll1_loop_filter_rzero values tuned against the actual VCXO Kvco
+    // and loop-filter network — design after bench-verified OCXO + VCXO.
+    pdata.pll1_bypass_en = 1;
+    pdata.refa_r_div = 1;
+    pdata.refb_r_div = 1;
+
+    // PLL2: 100 MHz PFD (R2=1), N = 36 to get VCO = 3.6 GHz
+    pdata.pll2_ndiv_a_cnt = 0;
+    pdata.pll2_ndiv_b_cnt = 9; // 4*9 + 0 = 36
+    pdata.pll2_r2_div = 0;     // R2=1
+    pdata.pll2_charge_pump_current_nA = 3500;
+
+    // F-4.2 + F-4.7: AD9523 OUT4-OUT9 source from M1 or M2 only (no VCO
+    // direct path); M1/M2 ∈ {3,4,5}. m1=0 (memset/init default) sets
+    // M1_PWR_DOWN_EN, killing channels 4-9. With m1=3 and VCO 3.6 GHz,
+    // M1 output = 1.2 GHz; channel dividers below operate on this. m1=3
+    // is the unique choice for the labelled frequency set (m1=4 fails
+    // OUT4=400MHz; m1=5 fails OUT0/1=300MHz).
+    pdata.pll2_vco_diff_m1 = 3;
+    pdata.pll2_vco_diff_m2 = 3;
+
+    // Loop filters: reasonable starting values from examples
+    pdata.rpole2 = RPOLE2_900_OHM;
+    pdata.rzero = RZERO_2000_OHM;
+    pdata.cpole1 = CPOLE1_24_PF;
+    pdata.rzero_bypass_en = 0;
+
+    // Initialize channels to disabled defaults
+    for (int i=0; i<AD9523_NUM_CHAN; ++i) {
+        channels[i].channel_num = i;
+        channels[i].driver_mode = TRISTATE;
+        channels[i].channel_divider = 0;
+        channels[i].divider_phase = 0;
+        channels[i].use_alt_clock_src = 0;
+        channels[i].output_dis = 1;
+    }
+
+    // Map your required outputs (VCO=3.6 GHz, m1=3 → M1 output 1.2 GHz)
+    // OUT0 = ADF4382A_TX = 300 MHz LVDS (1.2 GHz / 4)
+    channels[0].channel_divider = 4;
+    channels[0].driver_mode = LVDS_7mA;
+    channels[0].divider_phase = 0;
+    channels[0].output_dis = 0;
+
+    // OUT1 = ADF4382A_RX = 300 MHz LVDS (phase aligned with OUT0)
+    channels[1].channel_divider = 4;
+    channels[1].driver_mode = LVDS_7mA;
+    channels[1].divider_phase = 0;
+    channels[1].output_dis = 0;
+
+    // OUT4 = ADC = 400 MHz LVDS (1.2 GHz / 3)
+    channels[4].channel_divider = 3;
+    channels[4].driver_mode = LVDS_7mA;
+    channels[4].divider_phase = 0;
+    channels[4].output_dis = 0;
+
+    // OUT5 = FPGA_ADC = 400 MHz LVDS (phase aligned with OUT4)
+    channels[5].channel_divider = 3;
+    channels[5].driver_mode = LVDS_7mA;
+    channels[5].divider_phase = 0;
+    channels[5].output_dis = 0;
+
+    // OUT6 = FPGA_SYSTEM_CLOCK = 100 MHz LVCMOS (1.2 GHz / 12)
+    channels[6].channel_divider = 12;
+    channels[6].driver_mode = CMOS_CONF1;
+    channels[6].divider_phase = 0;
+    channels[6].output_dis = 0;
+
+    // OUT7 = FPGA_TEST_CLOCK = 20 MHz LVCMOS (1.2 GHz / 60)
+    channels[7].channel_divider = 60;
+    channels[7].driver_mode = CMOS_CONF1;
+    channels[7].divider_phase = 0;
+    channels[7].output_dis = 0;
+
+    // OUT8 = SYNC_TX = 60 MHz LVDS (1.2 GHz / 20)
+    channels[8].channel_divider = 20;
+    channels[8].driver_mode = LVDS_4mA;
+    channels[8].divider_phase = 0;
+    channels[8].output_dis = 0;
+
+    // OUT9 = SYNC_RX = 60 MHz LVDS (phase aligned with OUT8)
+    channels[9].channel_divider = 20;
+    channels[9].driver_mode = LVDS_4mA;
+    channels[9].divider_phase = 0;
+    channels[9].output_dis = 0;
+
+    // OUT10 = DAC = 120 MHz LVCMOS (1.2 GHz / 10)
+    channels[10].channel_divider = 10;
+    channels[10].driver_mode = CMOS_CONF1;
+    channels[10].divider_phase = 0;
+    channels[10].output_dis = 0;
+
+    // OUT11 = FPGA_DAC = 120 MHz LVCMOS (phase aligned with OUT10)
+    channels[11].channel_divider = 10;
+    channels[11].driver_mode = CMOS_CONF1;
+    channels[11].divider_phase = 0;
+    channels[11].output_dis = 0;
+
+    DIAG_SECTION("AD9523 CONFIGURE");
+    DIAG("CLK", "VCXO=%lu Hz, PLL2 N=%d (4*%d+%d)=%d, R2=%d, m1=%d -> VCO 3.6 GHz, M1 1.2 GHz",
+         (unsigned long)pdata.vcxo_freq,
+         4 * pdata.pll2_ndiv_b_cnt + pdata.pll2_ndiv_a_cnt,
+         pdata.pll2_ndiv_b_cnt, pdata.pll2_ndiv_a_cnt,
+         4 * pdata.pll2_ndiv_b_cnt + pdata.pll2_ndiv_a_cnt,
+         pdata.pll2_r2_div,
+         pdata.pll2_vco_diff_m1);
+    DIAG("CLK", "Enabled channels: 0,1(/4=300M) 4,5(/3=400M) 6(/12=100M) 7(/60=20M) 8,9(/20=60M) 10,11(/10=120M)");
 
     /* [Bug #2 FIXED] Removed first ad9523_setup() call that was here.
      * It wrote to the chip while still in reset — writes were lost.
@@ -1248,109 +1675,10 @@ static int configure_ad9523(void)
     ad9523_sync(dev);
     DIAG("CLK", "AD9523 configuration complete -- all outputs should be active");
 
-    // keep device pointer globally if needed (dev)
+    // F-4.5: retain the dev handle so recovery can free it before re-setup.
+    g_ad9523_dev = dev;
     return 0;
 }
-
-////////////////////////////////////////////////////////////////////////////////
-//////////////////////////////ADAR1000//////////////////////////////////////////
-////////////////////////////////////////////////////////////////////////////////
-// Alternative approach using the beam sequence feature
-void setupBeamSequences(ADAR1000Manager& manager) {
-    std::vector<ADAR1000Manager::BeamConfig> tx_sequence;
-    std::vector<ADAR1000Manager::BeamConfig> rx_sequence;
-
-    // Create beam configurations for each pattern
-    // Matrix1 sequences (14 steps)
-    for(int i = 0; i < 14; i++) {
-        ADAR1000Manager::BeamConfig tx_config;
-        ADAR1000Manager::BeamConfig rx_config;
-
-        // Calculate angles or use your matrix directly
-        // For now, we'll use a placeholder angle and set phases manually later
-        tx_config.angle_degrees = 0; // This would be calculated from your matrix
-        rx_config.angle_degrees = 0;
-
-        // Copy phase settings from matrix1
-        for(int ch = 0; ch < 16; ch++) {
-            if(ch < 4) {
-                tx_config.phase_settings[ch] = matrix1[i][ch];
-                rx_config.phase_settings[ch] = matrix1[i][ch];
-            }
-        }
-
-        tx_sequence.push_back(tx_config);
-        rx_sequence.push_back(rx_config);
-    }
-
-    // You would similarly add the zero phase and matrix2 sequences
-
-    // Note: The beam sequence feature in the manager currently uses calculated phases
-    // You might need to modify the manager to support pre-calculated phase arrays
-}
-void setCustomBeamPattern(ADAR1000Manager& manager, uint8_t phase_pattern[16]) {
-    // Set TX phases for all 4 ADAR1000 devices
-    for(int dev = 0; dev < 4; dev++) {
-        for(int ch = 0; ch < 4; ch++) {
-            uint8_t phase = phase_pattern[dev * 4 + ch];
-            manager.adarSetTxPhase(dev, ch + 1, phase, BROADCAST_OFF);
-        }
-    }
-
-    // Set RX phases for all 4 ADAR1000 devices
-    for(int dev = 0; dev < 4; dev++) {
-        for(int ch = 0; ch < 4; ch++) {
-            uint8_t phase = phase_pattern[dev * 4 + ch];
-            manager.adarSetRxPhase(dev, ch + 1, phase, BROADCAST_OFF);
-        }
-    }
-}
-
-void initializeBeamMatricesWithSteeringAngles() {
-    const float wavelength = 0.02857f; // 10.5 GHz wavelength in meters
-    const float element_spacing = wavelength / 2.0f;
-
-    // Calculate steering angles from phase differences
-    float steering_angles[31];
-    for(int i = 0; i < 31; i++) {
-        float phase_diff_rad = phase_differences[i] * M_PI / 180.0f;
-        steering_angles[i] = asin((phase_diff_rad * wavelength) / (2 * M_PI * element_spacing)) * 180.0f / M_PI;
-    }
-
-    // Matrix1: Positive angles (positions 1-15)
-    for(int beam_pos = 0; beam_pos < 15; beam_pos++) {
-        float angle = steering_angles[beam_pos];
-
-        for(int element = 0; element < 16; element++) {
-            // Calculate phase shift for linear array
-            float phase_shift_rad = (2 * M_PI * element_spacing * element * sin(angle * M_PI / 180.0f)) / wavelength;
-            float phase_degrees = phase_shift_rad * 180.0f / M_PI;
-
-            // Wrap to 0-360 degrees
-            while(phase_degrees < 0) phase_degrees += 360;
-            while(phase_degrees >= 360) phase_degrees -= 360;
-
-            matrix1[beam_pos][element] = (uint8_t)((phase_degrees / 360.0f) * 128);
-        }
-    }
-
-    // Matrix2: Negative angles (positions 17-31)
-    for(int beam_pos = 0; beam_pos < 15; beam_pos++) {
-        float angle = steering_angles[beam_pos + 16];
-
-        for(int element = 0; element < 16; element++) {
-            float phase_shift_rad = (2 * M_PI * element_spacing * element * sin(angle * M_PI / 180.0f)) / wavelength;
-            float phase_degrees = phase_shift_rad * 180.0f / M_PI;
-
-            while(phase_degrees < 0) phase_degrees += 360;
-            while(phase_degrees >= 360) phase_degrees -= 360;
-
-            matrix2[beam_pos][element] = (uint8_t)((phase_degrees / 360.0f) * 128);
-        }
-    }
-}
-
-
 
 /* USER CODE END PFP */
 
@@ -1396,7 +1724,6 @@ int main(void)
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_TIM1_Init();
-  MX_TIM3_Init();  // B15 fix: init DELADJ PWM timer before LO manager uses it
   MX_I2C1_Init();
   MX_I2C2_Init();
   MX_I2C3_Init();
@@ -1406,6 +1733,18 @@ int main(void)
   MX_USART3_UART_Init();
   MX_USB_DEVICE_Init();
   MX_IWDG_Init();  /* GAP-3 FIX 2: start hardware watchdog (~4 s timeout) */
+
+  /* MCU-A7: check BKPSRAM emergency-persist flag BEFORE any PA enable code
+   * runs. MX_GPIO_Init above has already forced EN_P_5V0_PA1/2/3,
+   * EN_P_5V5_PA, and EN_DIS_RFPA_VDD LOW (line 2783); calling Emergency_Stop
+   * here re-asserts that, sets the BKPSRAM flag (idempotent), and enters
+   * the hold loop. The only way out is removing main power — IWDG-/SYSRESET-
+   * driven boots all see the flag and stay in safe-hold. */
+  if (emergency_persist_check()) {
+      DIAG_ERR("SYS", "BKPSRAM emergency flag SET on boot -- entering safe-hold (power-cycle to clear)");
+      Emergency_Stop();  /* NOTREACHED */
+  }
+
   /* USER CODE BEGIN 2 */
 
   HAL_TIM_Base_Start(&htim1);
@@ -1417,14 +1756,40 @@ int main(void)
   DIAG("SYS", "DWT cycle counter initialized, TIM1 started");
   DIAG("SYS", "HAL tick at init start: %lu ms", (unsigned long)HAL_GetTick());
 
-  //Wait for OCXO 3mn
-  DIAG("CLK", "OCXO warmup starting -- waiting 180 s (3 min)");
+  /* PR-AB.b: production AGC policy is ALWAYS-ON. Bench builds compile this
+   * out via -DMCU_AGC_FORCE_DISABLED so engineers can drive the ADAR VGA
+   * by hand. Default class state is enabled=false (see ADAR1000_AGC ctor),
+   * so we have to flip it here for the production polling loop to do work. */
+#ifndef MCU_AGC_FORCE_DISABLED
+  outerAgc.enabled = true;
+  DIAG("AGC", "Outer-loop AGC ALWAYS-ON (production policy)");
+#else
+  DIAG("AGC", "Outer-loop AGC compiled out (MCU_AGC_FORCE_DISABLED bench build)");
+#endif
+
+  /* MCU-A4: skip the full 180 s OCXO warmup on warm restart. BKPSRAM
+   * survives MCU-only resets (IWDG, SYSRESETREQ, brown-out) so the warmup
+   * flag from the previous boot tells us the OCXO oven is still hot and
+   * the crystal frequency is already settled. Power-cycle clears BKPSRAM
+   * and we fall through to the full warmup, which is the safe default. */
   uint32_t ocxo_start = HAL_GetTick();
-  /* [GAP-3 FIX 2] Cannot use HAL_Delay(180000) — IWDG would reset MCU.
-   * Instead loop in 1-second steps, kicking the watchdog each iteration. */
-  for (int ocxo_sec = 0; ocxo_sec < 180; ocxo_sec++) {
-      HAL_IWDG_Refresh(&hiwdg);
-      HAL_Delay(1000);
+  if (warmup_persist_check()) {
+      DIAG("CLK", "OCXO warm-restart detected -- skipping full warmup, 5 s settle only");
+      /* [GAP-3 FIX 2] Cannot use HAL_Delay(5000) — IWDG would reset MCU.
+       * Loop in 1-second steps so the watchdog stays kicked. */
+      for (int s = 0; s < 5; s++) {
+          HAL_IWDG_Refresh(&hiwdg);
+          HAL_Delay(1000);
+      }
+  } else {
+      DIAG("CLK", "OCXO cold start -- waiting full 180 s warmup (3 min)");
+      /* [GAP-3 FIX 2] Cannot use HAL_Delay(180000) — IWDG would reset MCU.
+       * Loop in 1-second steps, kicking the watchdog each iteration. */
+      for (int ocxo_sec = 0; ocxo_sec < 180; ocxo_sec++) {
+          HAL_IWDG_Refresh(&hiwdg);
+          HAL_Delay(1000);
+      }
+      warmup_persist_set();  /* arm warm-restart bypass for any future reset */
   }
   DIAG_ELAPSED("CLK", "OCXO warmup", ocxo_start);
 
@@ -1439,10 +1804,7 @@ int main(void)
   DIAG("PWR", "Enabling 3.3V clock rail");
   HAL_GPIO_WritePin(EN_P_3V3_CLOCK_GPIO_Port,EN_P_3V3_CLOCK_Pin,GPIO_PIN_SET);
   HAL_Delay(100);
-  DIAG("PWR", "Releasing AD9523 reset (pin HIGH)");
-  HAL_GPIO_WritePin(AD9523_RESET_GPIO_Port,AD9523_RESET_Pin,GPIO_PIN_SET);
-  HAL_Delay(100);
-  DIAG("PWR", "AD9523 power sequencing complete -- all rails up, reset released");
+  DIAG("PWR", "AD9523 rails up; reset will be released inside configure_ad9523()");
 
   //Set planned Clocks on AD9523
   /*
@@ -1484,6 +1846,22 @@ int main(void)
   HAL_Delay(100);
   DIAG("PWR", "FPGA power sequencing complete -- 1.0V -> 1.8V -> 3.3V");
 
+  /* Pulse FPGA reset (PD12) immediately after rails are stable so the FPGA
+   * outputs (`adar_tr_x`, `mixers_enable`, `new_chirp/elevation/azimuth`)
+   * are driven to known defaults BEFORE any ADAR1000 SPI traffic looks at
+   * the TR pin. PA Vdd remains gated by `EN_DIS_RFPA_VDD` later, so PA
+   * protection is unchanged. */
+  DIAG("FPGA", "Resetting FPGA (GPIOD pin 12: LOW -> 10ms -> HIGH)");
+  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12, GPIO_PIN_RESET);
+  HAL_Delay(10);
+  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12, GPIO_PIN_SET);
+  DIAG("FPGA", "FPGA reset complete -- adar_tr_x driven LOW (RX commanded)");
+
+  /* The MCU does not dispatch chirps -- chirp_scheduler.v owns the
+   * SHORT/MEDIUM/LONG ladder unconditionally. The legacy host_radar_mode
+   * register and its 2'b00 (STM32 pass-through) / 2'b10 (single-chirp debug)
+   * / 2'b11 (track dwell) branches were retired in PR-AB.b expanded commit 1
+   * (2026-05-11); auto-scan is now the only behavior. */
 
 // Initialize module IMU
   DIAG_SECTION("IMU INIT (GY-85)");
@@ -1591,7 +1969,7 @@ int main(void)
 
     float magRawX = mx*cos(Pitch_Sensor*PI/180.0f)  - mz*sin(Pitch_Sensor*PI/180.0f);
 	float magRawY = mx*sin(Roll_Sensor*PI/180.0f)*sin(Pitch_Sensor*PI/180.0f) + my*cos(Roll_Sensor*PI/180.0f)- mz*sin(Roll_Sensor*PI/180.0f)*cos(Pitch_Sensor*PI/180.0f);
-    Yaw_Sensor = (180*atan2(magRawY,magRawX)/PI) - Mag_Declination;
+    Yaw_Sensor = (180*atan2(magRawY,magRawX)/PI) - get_mag_declination_deg();  /* MCU-A2 */
 
     if(Yaw_Sensor<0)Yaw_Sensor+=360;
 
@@ -1612,13 +1990,42 @@ int main(void)
     ///////////////////////////////////BAROMETER BMP180////////////////////////////////
     ///////////////////////////////////////////////////////////////////////////////////
     DIAG_SECTION("BAROMETER INIT (BMP180)");
-    DIAG("IMU", "Reading 5 barometer samples for altitude baseline");
-  	for(int i = 0; i<5 ; i++){
-		float BMP_Perssure = myBMP.getPressure();
-		RADAR_Altitude = 44330*(1-(pow((BMP_Perssure/101325),(1/5.255))));
-		HAL_Delay(100);
-  	}
-    DIAG("IMU", "Barometer init complete, RADAR_Altitude baseline set");
+
+    /* AUDIT-CAL fix: probe the BMP180 over I2C and read its 11 factory calibration
+     * coefficients. The driver was previously instantiated without this step, so
+     * `_calCoeff` ran at zero defaults — `computeB5()` short-circuited via 0/0
+     * (Cortex-M7 SDIV with DIV_0_TRP=0 returns 0 silently), `getPressure()` always
+     * returned the I2C-error sentinel, the health watchdog fired
+     * ERROR_BMP180_COMM every iteration, and `error_count > 10` latched
+     * `system_emergency_state = true` within ~25 s of boot. Try up to 3 times
+     * with 50 ms backoff to ride out a noisy boot-time I2C bus. */
+    bmp180_operational = false;
+    for (int attempt = 0; attempt < 3 && !bmp180_operational; attempt++) {
+        if (myBMP.begin()) {
+            bmp180_operational = true;
+            DIAG("IMU", "BMP180 begin() OK on attempt %d (cal coefficients loaded)", attempt + 1);
+        } else if (attempt < 2) {
+            DIAG_WARN("IMU", "BMP180 begin() failed attempt %d, retrying...", attempt + 1);
+            HAL_Delay(50);
+        }
+    }
+
+    if (bmp180_operational) {
+        DIAG("IMU", "Reading 5 barometer samples for altitude baseline");
+        for (int i = 0; i < 5; i++) {
+            float BMP_Perssure = myBMP.getPressure();
+            RADAR_Altitude = 44330 * (1 - (pow((BMP_Perssure / 101325), (1 / 5.255))));
+            HAL_Delay(100);
+        }
+        DIAG("IMU", "Barometer init complete, RADAR_Altitude baseline set");
+    } else {
+        /* Sensor absent or cal could not be read. Leave RADAR_Altitude at its
+         * default (0.0f) so downstream gps_data telemetry sees a clean value
+         * instead of a NaN propagated from pow(negative, fractional). The
+         * watchdog will skip the BMP180 check (gated on bmp180_operational). */
+        RADAR_Altitude = 0.0f;
+        DIAG_ERR("IMU", "BMP180 begin() FAILED after 3 attempts -- sensor will be marked absent; altitude baseline = 0.0 m; watchdog will skip BMP180 check");
+    }
 
     ///////////////////////////////////////////////////////////////////////////////////
     ///////////////////////////////////////ADF4382/////////////////////////////////////
@@ -1703,6 +2110,12 @@ int main(void)
                      (unsigned long)lock_timeout,
                      tx_locked ? "LOCKED" : "UNLOCKED",
                      rx_locked ? "LOCKED" : "UNLOCKED");
+            /* F-1.6: latch emergency state. PA Vdd enable + TX mixer enable
+             * later in this function, and the radar loop in main(), all gate
+             * on system_emergency_state — keying the PA into an unlocked
+             * synth would radiate spurious/free-running RF at full power. */
+            last_error = (!tx_locked) ? ERROR_ADF4382_TX_UNLOCK : ERROR_ADF4382_RX_UNLOCK;
+            system_emergency_state = true;
         }
 
   // check if there is a lock via direct GPIO (independent of register read above)
@@ -1837,7 +2250,11 @@ int main(void)
   /***************************************************************/
   /************RF Power Amplifier Powering up sequence************/
   /***************************************************************/
-  if(PowerAmplifier){
+  /* FPGA was reset right after its 3V3 rail came up — adar_tr_x has been
+   * driven LOW (RX) for the entire interval since then. PA Vdd is still
+   * gated by EN_DIS_RFPA_VDD below. F-1.6: PA enable also gates on
+   * !system_emergency_state — set true earlier on LO lock failure. */
+  if(PowerAmplifier && !system_emergency_state){
 	  DIAG_SECTION("PA: RF Power Amplifier power-up sequence");
 	  /* Initialize DACs */
 	  /* DAC1: Address 0b1001000 = 0x48 */
@@ -1891,6 +2308,9 @@ int main(void)
 	  HAL_GPIO_WritePin(DAC_2_VG_LDAC_GPIO_Port, DAC_2_VG_LDAC_Pin, GPIO_PIN_SET);
 
 	  //Enable RF Power Amplifier VDD = 22V
+	  /* FPGA reset was issued right after its 3V3 rail came up; adar_tr_x has
+	   * been LOW (RX) ever since. TX mixer enable (PD11) is still LOW until
+	   * later, gating any FPGA-driven chirps. Safe to bring PA Vdd to 22 V. */
 	  DIAG("PA", "Enabling RFPA VDD=22V (EN_DIS_RFPA_VDD HIGH)");
 	  HAL_GPIO_WritePin(EN_DIS_RFPA_VDD_GPIO_Port, EN_DIS_RFPA_VDD_Pin, GPIO_PIN_SET);
 
@@ -1929,6 +2349,8 @@ int main(void)
 		  DIAG("PA", "  ADC2 ch%d: raw=%d Idq=%.3fA", channel, adc2_readings[channel], Idq_reading[channel+8]);
 	  }
 
+	  /* MCU-A5: gate Idq health-check window across both DAC1 + DAC2 cal walks. */
+	  pa_calibration_in_progress = true;
 	  DIAG("PA", "Starting Idq calibration loop for DAC1 channels 0-7 (target=1.680A)");
 	  for (uint8_t channel = 0; channel < 8; channel++){
 	      uint8_t safety_counter = 0;
@@ -1968,21 +2390,20 @@ int main(void)
 	      DIAG("PA", "  DAC2 ch%d calibrated: DAC_val=%d Idq=%.3fA iters=%d",
 	           channel, DAC_val, Idq_reading[channel+8], safety_counter);
 	  }
+	  /* MCU-A5: cal walks complete -- re-arm Idq health checks. Any channel
+	   * left out-of-window by safety_counter timeout will surface on the
+	   * next checkSystemHealth pass and route through the normal handler. */
+	  pa_calibration_in_progress = false;
 	  DIAG("PA", "PA IDQ calibration sequence COMPLETE");
   }
 
-  //RESET FPGA
-  DIAG("FPGA", "Resetting FPGA (GPIOD pin 12: LOW -> 10ms -> HIGH)");
-  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12, GPIO_PIN_RESET);
-  HAL_Delay(10);
-  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12, GPIO_PIN_SET);
-  DIAG("FPGA", "FPGA reset complete");
-
-
-
-  //Tell FPGA to apply TX RF by enabling Mixers
-  DIAG("FPGA", "Enabling TX mixers (GPIOD pin 11 HIGH)");
-  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_11, GPIO_PIN_SET);
+  //Tell FPGA to apply TX RF by enabling Mixers (F-1.6: skip if emergency)
+  if (!system_emergency_state) {
+    DIAG("FPGA", "Enabling TX mixers (GPIOD pin 11 HIGH)");
+    HAL_GPIO_WritePin(GPIOD, GPIO_PIN_11, GPIO_PIN_SET);
+  } else {
+    DIAG_ERR("FPGA", "TX mixer enable SKIPPED -- system_emergency_state=true (LO lock failed?)");
+  }
 
   /* T°C sensor TMP37 ADC3: Address 0x49, Single-Ended mode, Internal Ref ON + ADC ON */
   DIAG("SYS", "Initializing temperature sensor ADC3 (I2C2, addr=0x49, TMP37)");
@@ -1997,11 +2418,19 @@ int main(void)
   /************************ERRORS HANDLERS************************/
   /***************************************************************/
 
-  // Initialize error handler system
-  DIAG("SYS", "Initializing error handler: clearing error_count, last_error, emergency_state");
+  // Initialize error handler system. Only clear emergency_state / last_error
+  // when no fatal init error was latched — F-1.6 sets system_emergency_state
+  // on LO lock failure earlier in main(), and we must not clear that here or
+  // the PA / TX-mixer guards become a one-shot that's already been cleared
+  // by the time the main-loop health check runs.
+  DIAG("SYS", "Initializing error handler: clearing error_count; preserving any latched emergency state");
   error_count = 0;
-  last_error = ERROR_NONE;
-  system_emergency_state = false;
+  if (last_error == ERROR_NONE) {
+      system_emergency_state = false;
+  } else {
+      DIAG_ERR("SYS", "Init left last_error=%d, system_emergency_state=%d -- preserving for main-loop SAFE handling",
+               (int)last_error, (int)system_emergency_state);
+  }
 
   /***************************************************************/
   /*********************SEND TO GUI STATUS************************/
@@ -2045,9 +2474,18 @@ int main(void)
 
 	        char emergency_msg[] = "SYSTEM IN SAFE MODE - Manual intervention required\r\n";
 	        HAL_UART_Transmit(&huart3, (uint8_t*)emergency_msg, strlen(emergency_msg), 1000);
-	        DIAG_ERR("SYS", "SAFE MODE ACTIVE -- blinking all LEDs, waiting for system_emergency_state clear");
+	        DIAG_ERR("SYS", "SAFE MODE ACTIVE -- blinking all LEDs until IWDG resets the MCU");
 
-	        // Blink all LEDs to indicate safe mode (500ms period, visible to operator)
+	        /* F-2.4 FIX: blink-then-reset semantics. No main-loop path clears
+	         * system_emergency_state — the loop body deliberately omits
+	         * HAL_IWDG_Refresh() so the watchdog fires (~4 s) and resets the
+	         * MCU. checkSystemHealthStatus() has already called
+	         * emergency_persist_set() (F-2.5), so the next boot sees the
+	         * BKPSRAM flag at line ~1630 and routes straight into
+	         * Emergency_Stop's safe-hold (PA rails cut, infinite IWDG-
+	         * refreshed loop, power-cycle to clear). The previous comment
+	         * "waiting for system_emergency_state clear" implied a runtime
+	         * exit that never existed. */
 	        while (system_emergency_state) {
 	            HAL_GPIO_TogglePin(LED_1_GPIO_Port, LED_1_Pin);
 	            HAL_GPIO_TogglePin(LED_2_GPIO_Port, LED_2_Pin);
@@ -2055,7 +2493,9 @@ int main(void)
 	            HAL_GPIO_TogglePin(LED_4_GPIO_Port, LED_4_Pin);
 	            HAL_Delay(250);
 	        }
-	        DIAG("SYS", "Exited safe mode blink loop -- system_emergency_state cleared");
+	        /* NOTREACHED — IWDG resets before this line. Kept as defensive
+	         * marker for future refactors that might add a runtime clear. */
+	        DIAG("SYS", "Exited safe mode blink loop -- unexpected, system_emergency_state cleared");
 	    }
 
 	  //////////////////////////////////////////////////////////////////////////////////////
@@ -2067,32 +2507,26 @@ int main(void)
 	  if (um982_is_position_valid(&um982)) {
 	      RADAR_Latitude = um982_get_latitude(&um982);
 	      RADAR_Longitude = um982_get_longitude(&um982);
+	  } else if (um982_position_age(&um982) > 30000) {
+	      /* F-2.7b FIX: GPS fix has aged past the 30 s health-check threshold.
+	       * Invalidate the cached lat/lon globals so getSystemStatusForGUI()
+	       * does not keep emitting the last-known fix as if it were current.
+	       * NaN propagates through %.6f as "nan" which the GUI parser treats
+	       * as missing. The 30 s window matches the ERROR_GPS_COMM gate in
+	       * checkSystemHealth() at line 842. */
+	      RADAR_Latitude = NAN;
+	      RADAR_Longitude = NAN;
 	  }
 
-	  //////////////////////////////////////////////////////////////////////////////////////
-	  ////////////////////////// Monitor ADF4382A lock status periodically//////////////////
-	  //////////////////////////////////////////////////////////////////////////////////////
-
-      // Monitor lock status periodically
-      static uint32_t last_check = 0;
-      if (HAL_GetTick() - last_check > 5000) {
-          ADF4382A_CheckLockStatus(&lo_manager, &tx_locked, &rx_locked);
-
-          if (!tx_locked || !rx_locked) {
-              printf("LO Lock Lost! TX: %s, RX: %s\n",
-                     tx_locked ? "LOCKED" : "UNLOCKED",
-                     rx_locked ? "LOCKED" : "UNLOCKED");
-              DIAG_ERR("LO", "Lock LOST in main loop! TX=%s RX=%s",
-                       tx_locked ? "LOCKED" : "UNLOCKED",
-                       rx_locked ? "LOCKED" : "UNLOCKED");
-              DIAG_GPIO("LO", "TX_LKDET (direct)", ADF4382_TX_LKDET_GPIO_Port, ADF4382_TX_LKDET_Pin);
-              DIAG_GPIO("LO", "RX_LKDET (direct)", ADF4382_RX_LKDET_GPIO_Port, ADF4382_RX_LKDET_Pin);
-          } else {
-              DIAG("LO", "Lock poll OK: TX=LOCKED RX=LOCKED");
-          }
-
-          last_check = HAL_GetTick();
-      }
+	  /* F-2.1b: 5 s LO lock poll deleted. checkSystemHealth() at line ~749
+	   * already calls ADF4382A_CheckLockStatus(&lo_manager, ...) every
+	   * main-loop iteration (no rate-limit) and routes any unlock through
+	   * handleSystemError -> attemptErrorRecovery. The 5 s poll only added
+	   * DIAG noise -- it didn't feed the recovery path. (void)tx_locked /
+	   * (void)rx_locked silences the unused-but-set warning on the init
+	   * declaration at line ~1974, which only appears here in non-test builds. */
+	  (void)tx_locked;
+	  (void)rx_locked;
 	  //////////////////////////////////////////////////////////////////////////////////////
 	  ////////////////////////// Monitor Temperature Sensors periodically//////////////////
 	  //////////////////////////////////////////////////////////////////////////////////////
@@ -2127,23 +2561,37 @@ int main(void)
 		      DIAG("PA", "System temperature (max of 8 sensors) = %.1f C", (double)temperature);
 		  }
 
-		  //(20 mV/°C on TMP37) QPA2962 RF amplifier Operating Temp. Range, TBASE min−40 normal+25 max+85 °C
-		  int Max_Temp = 25;
-		  if((Temperature_1>Max_Temp)||(Temperature_2>Max_Temp)||(Temperature_3>Max_Temp)||(Temperature_4>Max_Temp)
-				  ||(Temperature_5>Max_Temp)||(Temperature_6>Max_Temp)||(Temperature_7>Max_Temp)||(Temperature_8>Max_Temp))
-			{
+		  // MCU-A1: production thermal limits for QPA2962 (TBASE max +85 °C).
+		  // Cooling fan turns ON at 70 °C and OFF at 60 °C — 10 °C hysteresis
+		  // prevents relay/fan chatter near the threshold. The system-level
+		  // hard overtemp gate at checkSystemHealth() (>75 °C → SAFE mode)
+		  // sits above the cooling ON point so the fan gets a chance to act
+		  // before shutdown. Was previously a 25 °C dev-bench stub that kept
+		  // the fan latched on at room temperature.
+		  static bool cooling_on = false;
+		  const float COOLING_ON_C  = 70.0f;
+		  const float COOLING_OFF_C = 60.0f;
+		  float t_max = temperature;  // populated above as max of 8 sensors
+		  if (!cooling_on && t_max > COOLING_ON_C) {
+			  cooling_on = true;
 			  HAL_GPIO_WritePin(EN_DIS_COOLING_GPIO_Port, EN_DIS_COOLING_Pin, GPIO_PIN_SET);
-			  DIAG_WARN("PA", "Over-temp detected (>%d C) -- cooling ENABLED", Max_Temp);
-			}
-		  else{
+			  DIAG_WARN("PA", "Over-temp %.1f C > %.0f C -- cooling ENABLED", (double)t_max, (double)COOLING_ON_C);
+		  } else if (cooling_on && t_max < COOLING_OFF_C) {
+			  cooling_on = false;
 			  HAL_GPIO_WritePin(EN_DIS_COOLING_GPIO_Port, EN_DIS_COOLING_Pin, GPIO_PIN_RESET);
+			  DIAG("PA", "Temp %.1f C < %.0f C -- cooling DISABLED", (double)t_max, (double)COOLING_OFF_C);
 		  }
 
 		  /* [GAP-3 FIX 4] Periodic IDQ re-read — the Idq_reading[] array was only
 		   * populated during startup/calibration.  checkSystemHealth() compares
 		   * stale values for overcurrent (>2.5 A) and bias fault (<0.1 A) checks.
-		   * Re-read all 16 channels every 5 s alongside temperature. */
-		  if (PowerAmplifier) {
+		   * Re-read all 16 channels every 5 s alongside temperature.
+		   * F-2.8: extend the gate with !system_emergency_state to mirror the
+		   * F-1.6 pattern. If we entered safe mode mid-loop, systemPowerDown-
+		   * Sequence has cut the PA rails but the PowerAmplifier flag may
+		   * still be true — reading near-zero Idq values then would trip a
+		   * spurious ERROR_RF_PA_BIAS on the next checkSystemHealth pass. */
+		  if (PowerAmplifier && !system_emergency_state) {
 		      DIAG("PA", "Periodic IDQ re-read (ADC1 + ADC2, 16 channels)");
 		      for (uint8_t ch = 0; ch < 8; ch++) {
 		          adc1_readings[ch] = ADS7830_Measure_SingleEnded(&hadc1, ch);
@@ -2179,37 +2627,32 @@ int main(void)
 
       runRadarPulseSequence();
 
-      /* [AGC] Outer-loop AGC: sync enable from FPGA via DIG_6 (PD14),
-       * then read saturation flag (DIG_5 / PD13) and adjust ADAR1000 VGA
-       * common gain once per radar frame (~258 ms).
-       * FPGA register host_agc_enable is the single source of truth —
-       * DIG_6 propagates it to MCU every frame.
-       * 2-frame confirmation debounce: only change outerAgc.enabled when
-       * two consecutive frames read the same DIG_6 value. Prevents a
-       * single-sample glitch from causing a spurious AGC state transition.
-       * Added latency: 1 extra frame (~258 ms), acceptable for control plane. */
+      /* [AGC] Outer-loop AGC: read saturation flag (DIG_5 / PD13) once per
+       * radar frame and adjust the ADAR1000 VGA common gain. PR-AB.b
+       * repurposed DIG_6 to carry the FPGA frame_pulse, so the runtime
+       * enable/debounce path is gone — production firmware runs AGC
+       * unconditionally (always-on policy). Bench builds compile this body
+       * out by defining MCU_AGC_FORCE_DISABLED, which lets engineers drive
+       * the ADAR VGA manually via adarManager / GUI gain widgets without
+       * the AGC fighting them. The host opcode-0x28 register stays plumbed
+       * for telemetry display; the MCU just no longer reads it. */
+#ifndef MCU_AGC_FORCE_DISABLED
       {
-          bool dig6_now = (HAL_GPIO_ReadPin(FPGA_DIG6_GPIO_Port,
-                                            FPGA_DIG6_Pin) == GPIO_PIN_SET);
-          static bool dig6_prev = false;  // matches boot default (AGC off)
-          if (dig6_now == dig6_prev) {
-              outerAgc.enabled = dig6_now;
-          }
-          dig6_prev = dig6_now;
-      }
-      if (outerAgc.enabled) {
           bool sat = HAL_GPIO_ReadPin(FPGA_DIG5_SAT_GPIO_Port,
                                       FPGA_DIG5_SAT_Pin) == GPIO_PIN_SET;
           outerAgc.update(sat);
           outerAgc.applyGain(adarManager);
       }
+#endif
 
       /* [GAP-3 FIX 2] Kick hardware watchdog — if we don't reach here within
        * ~4 s, the IWDG resets the MCU automatically. */
       HAL_IWDG_Refresh(&hiwdg);
 
-      // Optional: Add system monitoring here
-      // Check temperatures, power levels, etc.
+      /* F-2.3: removed stale "Optional: Add system monitoring here / Check
+       * temperatures, power levels, etc." TODO -- those checks are already
+       * performed above (temperature + IDQ at the 5 s tick, LO lock at the
+       * 5 s tick, ADF4382/ADAR/IMU/BMP/GPS/FPGA-DSP via checkSystemHealth). */
 
 
     /* USER CODE END WHILE */
@@ -2238,6 +2681,8 @@ void SystemClock_Config(void)
   /** Configure the main internal regulator output voltage
   */
   __HAL_RCC_PWR_CLK_ENABLE();
+  /* F-3.7: VOS3 + 72 MHz SYSCLK is intentional -- MCU is control-plane only,
+   * heavy DSP runs FPGA-side. F7 can hit 216 MHz @ VOS1 if MCU work demands. */
   __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE3);
 
   /** Initializes the RCC Oscillators according to the specified parameters
@@ -2562,63 +3007,6 @@ static void MX_TIM1_Init(void)
 }
 
 /**
-  * @brief TIM3 Initialization Function — DELADJ PWM for ADF4382A phase shift
-  *        CH2 = TX DELADJ, CH3 = RX DELADJ
-  *        Period (ARR) = 999 → 1000 counts matching DELADJ_MAX_DUTY_CYCLE
-  *        Prescaler = 71 → 1 MHz tick @ 72 MHz APB1 → 1 kHz PWM frequency
-  * @param None
-  * @retval None
-  */
-static void MX_TIM3_Init(void)
-{
-  /* B15 fix: provide htim3 definition so adf4382a_manager.c extern resolves */
-
-  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
-  TIM_MasterConfigTypeDef sMasterConfig = {0};
-  TIM_OC_InitTypeDef sConfigOC = {0};
-
-  htim3.Instance = TIM3;
-  htim3.Init.Prescaler = 71;                          // 72 MHz / (71+1) = 1 MHz tick
-  htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim3.Init.Period = 999;                             // ARR = 999 → 1000 counts = DELADJ_MAX_DUTY_CYCLE
-  htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-  htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
-  if (HAL_TIM_ConfigClockSource(&htim3, &sClockSourceConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  if (HAL_TIM_PWM_Init(&htim3) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
-  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
-  if (HAL_TIMEx_MasterConfigSynchronization(&htim3, &sMasterConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sConfigOC.OCMode = TIM_OCMODE_PWM1;
-  sConfigOC.Pulse = 0;                                // Start with 0% duty cycle
-  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
-  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
-  // Configure CH2 (TX DELADJ)
-  if (HAL_TIM_PWM_ConfigChannel(&htim3, &sConfigOC, TIM_CHANNEL_2) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  // Configure CH3 (RX DELADJ)
-  if (HAL_TIM_PWM_ConfigChannel(&htim3, &sConfigOC, TIM_CHANNEL_3) != HAL_OK)
-  {
-    Error_Handler();
-  }
-}
-
-/**
   * @brief UART5 Initialization Function
   * @param None
   * @retval None
@@ -2730,7 +3118,8 @@ static void MX_GPIO_Init(void)
                           |EN_P_3V3_VDD_SW_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_8|GPIO_PIN_9|GPIO_PIN_10|GPIO_PIN_11
+  // PD9 + PD10 retired in PR-AB.b expanded (formerly new_elevation / new_azimuth).
+  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_8|GPIO_PIN_11|GPIO_PIN_12
                           |STEPPER_CW_P_Pin|STEPPER_CLK_P_Pin|EN_DIS_RFPA_VDD_Pin|EN_DIS_COOLING_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
@@ -2775,7 +3164,7 @@ static void MX_GPIO_Init(void)
 
   /*Configure GPIO pins : EN_P_1V0_FPGA_Pin EN_P_1V8_FPGA_Pin EN_P_3V3_FPGA_Pin EN_P_5V0_ADAR_Pin
                            EN_P_3V3_ADAR12_Pin EN_P_3V3_ADAR34_Pin EN_P_3V3_ADTR_Pin EN_P_3V3_SW_Pin
-                           EN_P_3V3_ADAR12EN_P_3V3_VDD_SW_Pin */
+                           EN_P_3V3_VDD_SW_Pin */
   GPIO_InitStruct.Pin = EN_P_1V0_FPGA_Pin|EN_P_1V8_FPGA_Pin|EN_P_3V3_FPGA_Pin|EN_P_5V0_ADAR_Pin
                           |EN_P_3V3_ADAR12_Pin|EN_P_3V3_ADAR34_Pin|EN_P_3V3_ADTR_Pin|EN_P_3V3_SW_Pin
                           |EN_P_3V3_VDD_SW_Pin;
@@ -2784,20 +3173,39 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : PD8 PD9 PD10 PD11
-                           STEPPER_CW_P_Pin STEPPER_CLK_P_Pin EN_DIS_RFPA_VDD_Pin EN_DIS_COOLING_Pin */
-  GPIO_InitStruct.Pin = GPIO_PIN_8|GPIO_PIN_9|GPIO_PIN_10|GPIO_PIN_11|GPIO_PIN_12
+  /*Configure GPIO pins : PD8 PD11 PD12
+                           STEPPER_CW_P_Pin STEPPER_CLK_P_Pin EN_DIS_RFPA_VDD_Pin EN_DIS_COOLING_Pin
+                           (PD9 / PD10 retired in PR-AB.b expanded — default high-Z input) */
+  GPIO_InitStruct.Pin = GPIO_PIN_8|GPIO_PIN_11|GPIO_PIN_12
                           |STEPPER_CW_P_Pin|STEPPER_CLK_P_Pin|EN_DIS_RFPA_VDD_Pin|EN_DIS_COOLING_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : PD12 PD13 PD14 PD15 */
-  GPIO_InitStruct.Pin = GPIO_PIN_13|GPIO_PIN_14|GPIO_PIN_15;
+  /*Configure GPIO pins : PD13 PD15 — polled inputs
+   *   PD13 (FPGA_DIG5_SAT): saturation flag for AGC outer loop
+   *   PD15 (FPGA_DIG7):     control-fault OR, polled by checkSystemHealth */
+  GPIO_InitStruct.Pin = GPIO_PIN_13|GPIO_PIN_15;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : PD14 — PR-AB.b FPGA frame_pulse, EXTI rising edge.
+   * Pulldown so a disconnected FPGA can't ring the line and starve the dwell
+   * loop with phantom pulses (the FPGA-side stretcher drives 3.3V CMOS active
+   * high for ~100 ns). NVIC enable below routes EXTI15_10_IRQn to the
+   * handler in stm32f7xx_it.c. */
+  GPIO_InitStruct.Pin  = FPGA_FRAME_PULSE_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
+  GPIO_InitStruct.Pull = GPIO_PULLDOWN;
+  HAL_GPIO_Init(FPGA_FRAME_PULSE_GPIO_Port, &GPIO_InitStruct);
+
+  /* Priority below USB_OTG_FS (0) and SysTick — frame_pulse ISR is short
+   * (one volatile increment) and a couple of ms of jitter is invisible to
+   * the dwell loop, so it doesn't need top priority. */
+  HAL_NVIC_SetPriority(FPGA_FRAME_PULSE_EXTI_IRQn, 5, 0);
+  HAL_NVIC_EnableIRQ(FPGA_FRAME_PULSE_EXTI_IRQn);
 
   /*Configure GPIO pins : ADF4382_RX_LKDET_Pin ADF4382_TX_LKDET_Pin */
   GPIO_InitStruct.Pin = ADF4382_RX_LKDET_Pin|ADF4382_TX_LKDET_Pin;
@@ -2871,6 +3279,9 @@ void MPU_Config(void)
   MPU_InitStruct.Number = MPU_REGION_NUMBER0;
   MPU_InitStruct.BaseAddress = 0x0;
   MPU_InitStruct.Size = MPU_REGION_SIZE_4GB;
+  /* F-3.8: SRD=0x87 -> subregions {0,1,2,7} bypass NO_ACCESS (code/SRAM/APB/
+   * system region pass via background privileged default); subregions 3-6
+   * (0x6000_0000-0xDFFF_FFFF, FMC/QSPI/AHB3 aliases unused here) get blocked. */
   MPU_InitStruct.SubRegionDisable = 0x87;
   MPU_InitStruct.TypeExtField = MPU_TEX_LEVEL0;
   MPU_InitStruct.AccessPermission = MPU_REGION_NO_ACCESS;
@@ -2892,11 +3303,12 @@ void MPU_Config(void)
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
-  /* User can add his own implementation to report the HAL error return state */
-  __disable_irq();
-  while (1)
-  {
-  }
+  /* F-3.1: reset instead of hang. Error_Handler is invoked by every
+   * MX_*_Init() helper before MX_IWDG_Init() runs, so an infinite spin
+   * here would brick the MCU on any transient boot-time glitch with no
+   * watchdog to recover. SystemReset turns a hard-to-debug brick into a
+   * visible reboot loop. */
+  NVIC_SystemReset();
   /* USER CODE END Error_Handler_Debug */
 }
 

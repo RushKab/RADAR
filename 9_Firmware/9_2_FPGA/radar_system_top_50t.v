@@ -19,6 +19,8 @@
  *   - 15 signals on Bank 35 (VCCO=3.3V, LVCMOS33)
  */
 
+`include "radar_params.vh"
+
 module radar_system_top_50t (
     // ===== System Clocks (Bank 15: 3.3V) =====
     input wire clk_100m,
@@ -60,12 +62,16 @@ module radar_system_top_50t (
     input wire [7:0] adc_d_n,
     input wire adc_dco_p,
     input wire adc_dco_n,
+    input wire adc_or_p,
+    input wire adc_or_n,
     output wire adc_pwdn,
 
     // ===== STM32 Control (Bank 15: 3.3V) =====
-    input wire stm32_new_chirp,
-    input wire stm32_new_elevation,
-    input wire stm32_new_azimuth,
+    // PR-AB.b expanded: stm32_new_elevation/azimuth retired (no consumer).
+    // stm32_beam_ready (PD8) is the MCU per-pattern ready toggle for the
+    // beam-ready handshake landed in commit 5; gated by opcode 0x1A inside
+    // radar_system_top (host_handshake_enable). Cold-reset = legacy off.
+    input wire stm32_beam_ready,
     input wire stm32_mixers_enable,
 
     // ===== FT2232H USB 2.0 Interface (Bank 35: 3.3V) =====
@@ -80,8 +86,8 @@ module radar_system_top_50t (
 
     // ===== FPGA→STM32 GPIO (Bank 15: 3.3V) =====
     output wire gpio_dig5,            // DIG_5 (H11→PD13): AGC saturation flag
-    output wire gpio_dig6,            // DIG_6 (G12→PD14): reserved
-    output wire gpio_dig7             // DIG_7 (H12→PD15): reserved
+    output wire gpio_dig6,            // DIG_6 (G12→PD14): stretched chirp_scheduler frame_pulse (PR-AB.b dwell sync)
+    output wire gpio_dig7             // DIG_7 (H12→PD15): control-fault OR (F-6.4 watchdog | F-1.2 CDC overrun)
 );
 
     // ===== Tie-off wires for unconstrained FT601 inputs (inactive with USB_MODE=1) =====
@@ -104,14 +110,12 @@ module radar_system_top_50t (
     wire        ft601_oe_n_nc;
     wire        ft601_siwu_n_nc;
     wire        ft601_clk_out_nc;
-    wire [5:0]  current_elevation_nc;
-    wire [5:0]  current_azimuth_nc;
     wire [5:0]  current_chirp_nc;
     wire        new_chirp_frame_nc;
     wire [31:0] dbg_doppler_data_nc;
     wire        dbg_doppler_valid_nc;
-    wire [4:0]  dbg_doppler_bin_nc;
-    wire [5:0]  dbg_range_bin_nc;
+    wire [`RP_DOPPLER_BIN_WIDTH-1:0]   dbg_doppler_bin_nc;
+    wire [`RP_RANGE_BIN_WIDTH_MAX-1:0] dbg_range_bin_nc;
     wire [3:0]  system_status_nc;
 
     (* DONT_TOUCH = "TRUE" *)
@@ -171,12 +175,12 @@ module radar_system_top_50t (
         .adc_d_n                (adc_d_n),
         .adc_dco_p              (adc_dco_p),
         .adc_dco_n              (adc_dco_n),
+        .adc_or_p               (adc_or_p),
+        .adc_or_n               (adc_or_n),
         .adc_pwdn               (adc_pwdn),
 
         // ----- STM32 Control -----
-        .stm32_new_chirp        (stm32_new_chirp),
-        .stm32_new_elevation    (stm32_new_elevation),
-        .stm32_new_azimuth      (stm32_new_azimuth),
+        .stm32_beam_ready       (stm32_beam_ready),
         .stm32_mixers_enable    (stm32_mixers_enable),
 
         // ----- FT2232H USB 2.0 (active on 50T, USB_MODE=1) -----
@@ -204,8 +208,6 @@ module radar_system_top_50t (
         .ft601_clk_out          (ft601_clk_out_nc),
 
         // ----- Status/Debug (no pins on 50T) -----
-        .current_elevation      (current_elevation_nc),
-        .current_azimuth        (current_azimuth_nc),
         .current_chirp          (current_chirp_nc),
         .new_chirp_frame        (new_chirp_frame_nc),
         .dbg_doppler_data       (dbg_doppler_data_nc),

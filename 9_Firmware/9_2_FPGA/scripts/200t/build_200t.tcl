@@ -55,7 +55,7 @@ set rtl_files [list \
     "${rtl_dir}/adc_clk_mmcm.v" \
     "${rtl_dir}/ad9484_interface_400m.v" \
     "${rtl_dir}/cdc_modules.v" \
-    "${rtl_dir}/chirp_memory_loader_param.v" \
+    "${rtl_dir}/chirp_reference_rom.v" \
     "${rtl_dir}/cic_decimator_4x_enhanced.v" \
     "${rtl_dir}/dac_interface_single.v" \
     "${rtl_dir}/ddc_400m.v" \
@@ -64,12 +64,11 @@ set rtl_files [list \
     "${rtl_dir}/edge_detector.v" \
     "${rtl_dir}/fir_lowpass.v" \
     "${rtl_dir}/frequency_matched_filter.v" \
-    "${rtl_dir}/latency_buffer.v" \
     "${rtl_dir}/matched_filter_multi_segment.v" \
     "${rtl_dir}/matched_filter_processing_chain.v" \
     "${rtl_dir}/nco_400m_enhanced.v" \
-    "${rtl_dir}/plfm_chirp_controller.v" \
-    "${rtl_dir}/radar_mode_controller.v" \
+    "${rtl_dir}/plfm_chirp_controller_v2.v" \
+    "${rtl_dir}/chirp_scheduler.v" \
     "${rtl_dir}/radar_receiver_final.v" \
     "${rtl_dir}/radar_system_top.v" \
     "${rtl_dir}/radar_transmitter.v" \

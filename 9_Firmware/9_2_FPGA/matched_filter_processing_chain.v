@@ -6,34 +6,49 @@
  * Pulse compression processing chain for AERIS-10 FMCW radar.
  * Implements: FFT(signal) → FFT(reference) → Conjugate multiply → IFFT
  *
- * This is a SIMULATION-COMPATIBLE implementation that replaces the Xilinx
- * FFT IP cores (FFT_enhanced) with behavioral Radix-2 DIT FFT engines.
- * For synthesis, replace the behavioral FFT instances with the actual
- * Xilinx xfft IP blocks.
+ * FFT is provided by fft_engine_axi_bridge — a port-compatible wrapper
+ * around xfft_2048, which selects between the Xilinx LogiCORE FFT v9.1 IP
+ * (synth + Vivado XSim, when FFT_USE_XILINX_IP is defined; pipelined
+ * streaming, ~N+150 cycles/pass) and the in-house fft_engine batched
+ * fallback (iverilog only, ~150K cycles/pass — sim coverage only).
+ * Production builds set FFT_USE_XILINX_IP in scripts/{50t,200t}/build_*.tcl.
+ * A single bridge instance is reused 3 times per frame; the conjugate
+ * multiply between the two forward FFTs is done in
+ * frequency_matched_filter.v (4-stage pipeline).
+ *
+ * History: an `ifdef SIMULATION inline behavioural FFT was removed in
+ * RX-NEW-1 (2026-04-23) — wrong-bin peaks masked real checks. The
+ * LogiCORE swap landed later under RX-NEW-3 to close the PRI budget by
+ * replacing the iterative in-house engine with pipelined streaming.
  *
  * Interface contract (from matched_filter_multi_segment.v line 361):
  *   .clk, .reset_n
  *   .adc_data_i, .adc_data_q, .adc_valid      <- from input buffer
- *   .chirp_counter                              <- 6-bit frame counter
- *   .long_chirp_real/imag, .short_chirp_real/imag <- reference (time-domain)
+ *   .ref_chirp_real/imag                     <- reference (time-domain)
  *   .range_profile_i, .range_profile_q, .range_profile_valid -> output
  *   .chain_state                                -> 4-bit status
  *
  * Clock domain: clk (100 MHz system clock)
  * Data format:  16-bit signed (Q15 fixed-point)
- * FFT size:     1024 points
+ * FFT size:     2048 points (parameterized via radar_params.vh)
  *
- * Pipeline states:
- *   IDLE -> FWD_FFT (collect 1024 samples + bit-reverse copy)
- *        -> FWD_BUTTERFLY (forward FFT of signal)
- *        -> REF_BITREV (bit-reverse copy reference into work arrays)
- *        -> REF_BUTTERFLY (forward FFT of reference)
- *        -> MULTIPLY (conjugate multiply in freq domain)
- *        -> INV_BITREV (bit-reverse copy product)
- *        -> INV_BUTTERFLY (inverse FFT + 1/N scaling)
- *        -> OUTPUT (stream 1024 samples)
+ * Pipeline states (FSM at lines 98-108):
+ *   IDLE -> COLLECT  (capture FFT_SIZE ADC + reference samples)
+ *        -> SIG_FFT  (feed signal into bridge, run forward FFT)
+ *        -> SIG_CAP  (capture signal FFT output into sig_buf)
+ *        -> REF_FFT  (feed reference, run forward FFT)
+ *        -> REF_CAP  (capture reference FFT output into ref_buf)
+ *        -> MULTIPLY (conjugate multiply, into prod_buf)
+ *        -> INV_FFT  (feed product, run inverse FFT)
+ *        -> INV_CAP  (capture IFFT output into prod_buf)
+ *        -> OUTPUT   (stream FFT_SIZE pulse-compressed samples)
  *        -> DONE -> IDLE
+ *
+ *   Bit-reversal is handled inside the FFT IP (and the iverilog fallback);
+ *   no explicit bit-reverse stage in this FSM.
  */
+
+`include "radar_params.vh"
 
 module matched_filter_processing_chain (
     input wire clk,
@@ -44,14 +59,14 @@ module matched_filter_processing_chain (
     input wire [15:0] adc_data_q,
     input wire adc_valid,
 
-    // Chirp counter (for future multi-chirp modes)
-    input wire [5:0] chirp_counter,
+    // RX-A1 (closed 2026-04-27): chirp_counter port removed — never read
+    // inside the chain. multi_segment passed it through to nothing.
 
     // Reference chirp (time-domain, latency-aligned by upstream buffer)
-    input wire [15:0] long_chirp_real,
-    input wire [15:0] long_chirp_imag,
-    input wire [15:0] short_chirp_real,
-    input wire [15:0] short_chirp_imag,
+    // Upstream chirp_reference_rom selects SHORT/MEDIUM/LONG reference
+    // via wave_sel[1:0] — this single pair carries whichever is active.
+    input wire [15:0] ref_chirp_real,
+    input wire [15:0] ref_chirp_imag,
 
     // Output: range profile (pulse-compressed)
     output wire signed [15:0] range_profile_i,
@@ -62,489 +77,25 @@ module matched_filter_processing_chain (
     output wire [3:0] chain_state
 );
 
-`ifdef SIMULATION
 // ============================================================================
-// PARAMETERS
+// IMPLEMENTATION — freq-domain MF via fft_engine_axi_bridge → xfft_2048
 // ============================================================================
-localparam FFT_SIZE   = 1024;
-localparam ADDR_BITS  = 10;    // log2(1024)
-
-// State encoding (4-bit, up to 16 states)
-localparam [3:0] ST_IDLE           = 4'd0;
-localparam [3:0] ST_FWD_FFT        = 4'd1;   // Collect samples + bit-reverse
-localparam [3:0] ST_FWD_BUTTERFLY  = 4'd2;   // Signal FFT butterflies
-localparam [3:0] ST_REF_BITREV     = 4'd3;   // Bit-reverse copy reference
-localparam [3:0] ST_REF_BUTTERFLY  = 4'd4;   // Reference FFT butterflies
-localparam [3:0] ST_MULTIPLY       = 4'd5;   // Conjugate multiply
-localparam [3:0] ST_INV_BITREV     = 4'd6;   // Bit-reverse copy product
-localparam [3:0] ST_INV_BUTTERFLY  = 4'd7;   // IFFT butterflies + scale
-localparam [3:0] ST_OUTPUT         = 4'd8;   // Stream results
-localparam [3:0] ST_DONE           = 4'd9;   // Return to idle
-
-reg [3:0] state;
-
-// ============================================================================
-// SIGNAL BUFFERS
-// ============================================================================
-// Input sample counter
-reg [ADDR_BITS:0] fwd_in_count;     // 0..1024
-reg fwd_frame_done;                  // All 1024 samples received
-
-// Signal time-domain buffer
-reg signed [15:0] fwd_buf_i [0:FFT_SIZE-1];
-reg signed [15:0] fwd_buf_q [0:FFT_SIZE-1];
-
-// Signal FFT output (frequency domain)
-reg signed [15:0] fwd_out_i [0:FFT_SIZE-1];
-reg signed [15:0] fwd_out_q [0:FFT_SIZE-1];
-reg fwd_out_valid;
-
-// Reference time-domain buffer
-reg signed [15:0] ref_buf_i [0:FFT_SIZE-1];
-reg signed [15:0] ref_buf_q [0:FFT_SIZE-1];
-
-// Reference FFT output (frequency domain)
-reg signed [15:0] ref_fft_i [0:FFT_SIZE-1];
-reg signed [15:0] ref_fft_q [0:FFT_SIZE-1];
-
-// ============================================================================
-// CONJUGATE MULTIPLY OUTPUT
-// ============================================================================
-reg signed [15:0] mult_out_i [0:FFT_SIZE-1];
-reg signed [15:0] mult_out_q [0:FFT_SIZE-1];
-reg mult_done;
-
-// ============================================================================
-// INVERSE FFT OUTPUT
-// ============================================================================
-reg signed [15:0] ifft_out_i [0:FFT_SIZE-1];
-reg signed [15:0] ifft_out_q [0:FFT_SIZE-1];
-reg ifft_done;
-
-// Output streaming
-reg [ADDR_BITS:0] out_count;
-reg out_valid_reg;
-reg signed [15:0] out_i_reg, out_q_reg;
-
-// ============================================================================
-// BEHAVIORAL RADIX-2 DIT FFT (simulation only)
-// ============================================================================
-// Working arrays for FFT computation (shared between fwd, ref, and inv FFTs)
-reg signed [31:0] work_re [0:FFT_SIZE-1];
-reg signed [31:0] work_im [0:FFT_SIZE-1];
-
-// Bit-reverse function
-function [ADDR_BITS-1:0] bit_reverse;
-    input [ADDR_BITS-1:0] val;
-    integer b;
-    begin
-        bit_reverse = 0;
-        for (b = 0; b < ADDR_BITS; b = b + 1)
-            bit_reverse[ADDR_BITS-1-b] = val[b];
-    end
-endfunction
-
-// FFT computation variables
-integer fft_stage, fft_k, fft_j, fft_half, fft_span;
-integer fft_idx_even, fft_idx_odd;
-reg signed [31:0] tw_re, tw_im;
-reg signed [31:0] t_re, t_im;
-reg signed [31:0] u_re, u_im;
-real tw_angle;
-
-// ============================================================================
-// MAIN STATE MACHINE
-// ============================================================================
-integer i;
-
-always @(posedge clk or negedge reset_n) begin
-    if (!reset_n) begin
-        state          <= ST_IDLE;
-        fwd_in_count   <= 0;
-        fwd_frame_done <= 0;
-        fwd_out_valid  <= 0;
-        mult_done      <= 0;
-        ifft_done      <= 0;
-        out_count      <= 0;
-        out_valid_reg  <= 0;
-        out_i_reg      <= 16'd0;
-        out_q_reg      <= 16'd0;
-    end else begin
-        // Defaults
-        out_valid_reg <= 1'b0;
-
-        case (state)
-        // ================================================================
-        // IDLE: Wait for valid ADC data, start collecting 1024 samples
-        // ================================================================
-        ST_IDLE: begin
-            fwd_in_count   <= 0;
-            fwd_frame_done <= 0;
-            fwd_out_valid  <= 0;
-            mult_done      <= 0;
-            ifft_done      <= 0;
-            out_count      <= 0;
-
-            if (adc_valid) begin
-                // Store first sample (signal + reference)
-                fwd_buf_i[0] <= $signed(adc_data_i);
-                fwd_buf_q[0] <= $signed(adc_data_q);
-                ref_buf_i[0] <= $signed(long_chirp_real);
-                ref_buf_q[0] <= $signed(long_chirp_imag);
-                fwd_in_count <= 1;
-                state        <= ST_FWD_FFT;
-            end
-        end
-
-        // ================================================================
-        // FWD_FFT: Collect remaining samples, then bit-reverse copy signal
-        // ================================================================
-        ST_FWD_FFT: begin
-            if (!fwd_frame_done) begin
-                // Still collecting samples
-                if (adc_valid && fwd_in_count < FFT_SIZE) begin
-                    fwd_buf_i[fwd_in_count] <= $signed(adc_data_i);
-                    fwd_buf_q[fwd_in_count] <= $signed(adc_data_q);
-                    ref_buf_i[fwd_in_count] <= $signed(long_chirp_real);
-                    ref_buf_q[fwd_in_count] <= $signed(long_chirp_imag);
-                    fwd_in_count <= fwd_in_count + 1;
-                end
-
-                if (fwd_in_count == FFT_SIZE) begin
-                    fwd_frame_done <= 1;
-
-                    // Bit-reverse copy SIGNAL into work arrays (via <=)
-                    for (i = 0; i < FFT_SIZE; i = i + 1) begin
-                        work_re[bit_reverse(i[ADDR_BITS-1:0])] <= {{16{fwd_buf_i[i][15]}}, fwd_buf_i[i]};
-                        work_im[bit_reverse(i[ADDR_BITS-1:0])] <= {{16{fwd_buf_q[i][15]}}, fwd_buf_q[i]};
-                    end
-                end
-            end else begin
-                // Bit-reverse copy settled on previous clock.
-                // Now transition to butterfly computation.
-                state <= ST_FWD_BUTTERFLY;
-            end
-        end
-
-        // ================================================================
-        // FWD_BUTTERFLY: Forward FFT of signal (all stages, simulation only)
-        // ================================================================
-        ST_FWD_BUTTERFLY: begin
-            // In-place radix-2 DIT butterflies (blocking assignments)
-            for (fft_stage = 0; fft_stage < ADDR_BITS; fft_stage = fft_stage + 1) begin
-                fft_half = 1 << fft_stage;
-                fft_span = fft_half << 1;
-                for (fft_k = 0; fft_k < FFT_SIZE; fft_k = fft_k + fft_span) begin
-                    for (fft_j = 0; fft_j < fft_half; fft_j = fft_j + 1) begin
-                        fft_idx_even = fft_k + fft_j;
-                        fft_idx_odd  = fft_idx_even + fft_half;
-
-                        tw_angle = -2.0 * 3.14159265358979 * fft_j / (fft_span * 1.0);
-                        tw_re = $rtoi($cos(tw_angle) * 32767.0);
-                        tw_im = $rtoi($sin(tw_angle) * 32767.0);
-
-                        t_re = (work_re[fft_idx_odd] * tw_re - work_im[fft_idx_odd] * tw_im) >>> 15;
-                        t_im = (work_re[fft_idx_odd] * tw_im + work_im[fft_idx_odd] * tw_re) >>> 15;
-
-                        u_re = work_re[fft_idx_even];
-                        u_im = work_im[fft_idx_even];
-
-                        work_re[fft_idx_even] = u_re + t_re;
-                        work_im[fft_idx_even] = u_im + t_im;
-                        work_re[fft_idx_odd]  = u_re - t_re;
-                        work_im[fft_idx_odd]  = u_im - t_im;
-                    end
-                end
-            end
-
-            // Copy signal FFT results to fwd_out (saturate to 16-bit)
-            for (i = 0; i < FFT_SIZE; i = i + 1) begin
-                if (work_re[i] > 32767)
-                    fwd_out_i[i] <= 16'sh7FFF;
-                else if (work_re[i] < -32768)
-                    fwd_out_i[i] <= 16'sh8000;
-                else
-                    fwd_out_i[i] <= work_re[i][15:0];
-
-                if (work_im[i] > 32767)
-                    fwd_out_q[i] <= 16'sh7FFF;
-                else if (work_im[i] < -32768)
-                    fwd_out_q[i] <= 16'sh8000;
-                else
-                    fwd_out_q[i] <= work_im[i][15:0];
-            end
-
-            fwd_out_valid <= 1;
-            state <= ST_REF_BITREV;
-
-            `ifdef SIMULATION
-            $display("[MF_CHAIN] Forward FFT complete");
-            `endif
-        end
-
-        // ================================================================
-        // REF_BITREV: Bit-reverse copy reference into work arrays
-        // ================================================================
-        ST_REF_BITREV: begin
-            for (i = 0; i < FFT_SIZE; i = i + 1) begin
-                work_re[bit_reverse(i[ADDR_BITS-1:0])] <= {{16{ref_buf_i[i][15]}}, ref_buf_i[i]};
-                work_im[bit_reverse(i[ADDR_BITS-1:0])] <= {{16{ref_buf_q[i][15]}}, ref_buf_q[i]};
-            end
-            state <= ST_REF_BUTTERFLY;
-        end
-
-        // ================================================================
-        // REF_BUTTERFLY: Forward FFT of reference (same algorithm as signal)
-        // ================================================================
-        ST_REF_BUTTERFLY: begin
-            for (fft_stage = 0; fft_stage < ADDR_BITS; fft_stage = fft_stage + 1) begin
-                fft_half = 1 << fft_stage;
-                fft_span = fft_half << 1;
-                for (fft_k = 0; fft_k < FFT_SIZE; fft_k = fft_k + fft_span) begin
-                    for (fft_j = 0; fft_j < fft_half; fft_j = fft_j + 1) begin
-                        fft_idx_even = fft_k + fft_j;
-                        fft_idx_odd  = fft_idx_even + fft_half;
-
-                        tw_angle = -2.0 * 3.14159265358979 * fft_j / (fft_span * 1.0);
-                        tw_re = $rtoi($cos(tw_angle) * 32767.0);
-                        tw_im = $rtoi($sin(tw_angle) * 32767.0);
-
-                        t_re = (work_re[fft_idx_odd] * tw_re - work_im[fft_idx_odd] * tw_im) >>> 15;
-                        t_im = (work_re[fft_idx_odd] * tw_im + work_im[fft_idx_odd] * tw_re) >>> 15;
-
-                        u_re = work_re[fft_idx_even];
-                        u_im = work_im[fft_idx_even];
-
-                        work_re[fft_idx_even] = u_re + t_re;
-                        work_im[fft_idx_even] = u_im + t_im;
-                        work_re[fft_idx_odd]  = u_re - t_re;
-                        work_im[fft_idx_odd]  = u_im - t_im;
-                    end
-                end
-            end
-
-            // Copy reference FFT results to ref_fft (saturate to 16-bit)
-            for (i = 0; i < FFT_SIZE; i = i + 1) begin
-                if (work_re[i] > 32767)
-                    ref_fft_i[i] <= 16'sh7FFF;
-                else if (work_re[i] < -32768)
-                    ref_fft_i[i] <= 16'sh8000;
-                else
-                    ref_fft_i[i] <= work_re[i][15:0];
-
-                if (work_im[i] > 32767)
-                    ref_fft_q[i] <= 16'sh7FFF;
-                else if (work_im[i] < -32768)
-                    ref_fft_q[i] <= 16'sh8000;
-                else
-                    ref_fft_q[i] <= work_im[i][15:0];
-            end
-
-            state <= ST_MULTIPLY;
-
-            `ifdef SIMULATION
-            $display("[MF_CHAIN] Reference FFT complete");
-            `endif
-        end
-
-        // ================================================================
-        // MULTIPLY: Conjugate multiply FFT(signal) x conj(FFT(reference))
-        // (a+jb)(c-jd) = (ac+bd) + j(bc-ad)
-        // Uses fwd_out (signal FFT) and ref_fft (reference FFT)
-        // ================================================================
-        ST_MULTIPLY: begin
-            for (i = 0; i < FFT_SIZE; i = i + 1) begin : mult_loop
-                reg signed [31:0] a, b, c, d;
-                reg signed [31:0] ac, bd, bc, ad;
-                reg signed [31:0] re_result, im_result;
-                
-                a = {{16{fwd_out_i[i][15]}}, fwd_out_i[i]};
-                b = {{16{fwd_out_q[i][15]}}, fwd_out_q[i]};
-                c = {{16{ref_fft_i[i][15]}}, ref_fft_i[i]};
-                d = {{16{ref_fft_q[i][15]}}, ref_fft_q[i]};
-
-                ac = (a * c) >>> 15;
-                bd = (b * d) >>> 15;
-                bc = (b * c) >>> 15;
-                ad = (a * d) >>> 15;
-
-                re_result = ac + bd;
-                im_result = bc - ad;
-
-                // Saturate
-                if (re_result > 32767)
-                    mult_out_i[i] <= 16'sh7FFF;
-                else if (re_result < -32768)
-                    mult_out_i[i] <= 16'sh8000;
-                else
-                    mult_out_i[i] <= re_result[15:0];
-
-                if (im_result > 32767)
-                    mult_out_q[i] <= 16'sh7FFF;
-                else if (im_result < -32768)
-                    mult_out_q[i] <= 16'sh8000;
-                else
-                    mult_out_q[i] <= im_result[15:0];
-            end
-
-            mult_done <= 1;
-            state     <= ST_INV_BITREV;
-
-            `ifdef SIMULATION
-            $display("[MF_CHAIN] Conjugate multiply complete");
-            `endif
-        end
-
-        // ================================================================
-        // INV_BITREV: Bit-reverse copy conjugate-multiply product
-        // ================================================================
-        ST_INV_BITREV: begin
-            for (i = 0; i < FFT_SIZE; i = i + 1) begin
-                work_re[bit_reverse(i[ADDR_BITS-1:0])] <= {{16{mult_out_i[i][15]}}, mult_out_i[i]};
-                work_im[bit_reverse(i[ADDR_BITS-1:0])] <= {{16{mult_out_q[i][15]}}, mult_out_q[i]};
-            end
-            state <= ST_INV_BUTTERFLY;
-        end
-
-        // ================================================================
-        // INV_BUTTERFLY: IFFT butterflies (positive twiddle) + 1/N scaling
-        // ================================================================
-        ST_INV_BUTTERFLY: begin
-            for (fft_stage = 0; fft_stage < ADDR_BITS; fft_stage = fft_stage + 1) begin
-                fft_half = 1 << fft_stage;
-                fft_span = fft_half << 1;
-                for (fft_k = 0; fft_k < FFT_SIZE; fft_k = fft_k + fft_span) begin
-                    for (fft_j = 0; fft_j < fft_half; fft_j = fft_j + 1) begin
-                        fft_idx_even = fft_k + fft_j;
-                        fft_idx_odd  = fft_idx_even + fft_half;
-
-                        // IFFT twiddle: +2*pi (positive exponent for inverse)
-                        tw_angle = +2.0 * 3.14159265358979 * fft_j / (fft_span * 1.0);
-                        tw_re = $rtoi($cos(tw_angle) * 32767.0);
-                        tw_im = $rtoi($sin(tw_angle) * 32767.0);
-
-                        t_re = (work_re[fft_idx_odd] * tw_re - work_im[fft_idx_odd] * tw_im) >>> 15;
-                        t_im = (work_re[fft_idx_odd] * tw_im + work_im[fft_idx_odd] * tw_re) >>> 15;
-
-                        u_re = work_re[fft_idx_even];
-                        u_im = work_im[fft_idx_even];
-
-                        work_re[fft_idx_even] = u_re + t_re;
-                        work_im[fft_idx_even] = u_im + t_im;
-                        work_re[fft_idx_odd]  = u_re - t_re;
-                        work_im[fft_idx_odd]  = u_im - t_im;
-                    end
-                end
-            end
-
-            // Scale by 1/N (right shift by log2(1024) = 10) and store
-            for (i = 0; i < FFT_SIZE; i = i + 1) begin : ifft_scale
-                reg signed [31:0] scaled_re, scaled_im;
-                scaled_re = work_re[i] >>> ADDR_BITS;
-                scaled_im = work_im[i] >>> ADDR_BITS;
-
-                if (scaled_re > 32767)
-                    ifft_out_i[i] <= 16'sh7FFF;
-                else if (scaled_re < -32768)
-                    ifft_out_i[i] <= 16'sh8000;
-                else
-                    ifft_out_i[i] <= scaled_re[15:0];
-
-                if (scaled_im > 32767)
-                    ifft_out_q[i] <= 16'sh7FFF;
-                else if (scaled_im < -32768)
-                    ifft_out_q[i] <= 16'sh8000;
-                else
-                    ifft_out_q[i] <= scaled_im[15:0];
-            end
-
-            ifft_done <= 1;
-            state     <= ST_OUTPUT;
-
-            `ifdef SIMULATION
-            $display("[MF_CHAIN] Inverse FFT complete — range profile ready");
-            `endif
-        end
-
-        // ================================================================
-        // OUTPUT: Stream out 1024 range profile samples, one per clock
-        // ================================================================
-        ST_OUTPUT: begin
-            if (out_count < FFT_SIZE) begin
-                out_i_reg     <= ifft_out_i[out_count];
-                out_q_reg     <= ifft_out_q[out_count];
-                out_valid_reg <= 1'b1;
-                out_count     <= out_count + 1;
-            end else begin
-                state <= ST_DONE;
-            end
-        end
-
-        // ================================================================
-        // DONE: Return to idle, ready for next frame
-        // ================================================================
-        ST_DONE: begin
-            state <= ST_IDLE;
-
-            `ifdef SIMULATION
-            $display("[MF_CHAIN] Frame complete, returning to IDLE");
-            `endif
-        end
-
-        default: state <= ST_IDLE;
-        endcase
-    end
-end
-
-// ============================================================================
-// OUTPUT ASSIGNMENTS
-// ============================================================================
-assign range_profile_i     = out_i_reg;
-assign range_profile_q     = out_q_reg;
-assign range_profile_valid = out_valid_reg;
-assign chain_state         = state;
-
-// ============================================================================
-// BUFFER INITIALIZATION (simulation)
-// ============================================================================
-integer init_idx;
-initial begin
-    for (init_idx = 0; init_idx < FFT_SIZE; init_idx = init_idx + 1) begin
-        fwd_buf_i[init_idx]  = 16'd0;
-        fwd_buf_q[init_idx]  = 16'd0;
-        fwd_out_i[init_idx]  = 16'd0;
-        fwd_out_q[init_idx]  = 16'd0;
-        ref_buf_i[init_idx]  = 16'd0;
-        ref_buf_q[init_idx]  = 16'd0;
-        ref_fft_i[init_idx]  = 16'd0;
-        ref_fft_q[init_idx]  = 16'd0;
-        mult_out_i[init_idx] = 16'd0;
-        mult_out_q[init_idx] = 16'd0;
-        ifft_out_i[init_idx] = 16'd0;
-        ifft_out_q[init_idx] = 16'd0;
-        work_re[init_idx]    = 32'd0;
-        work_im[init_idx]    = 32'd0;
-    end
-end
-
-`else
-// ============================================================================
-// SYNTHESIS IMPLEMENTATION — Radix-2 DIT FFT via fft_engine
-// ============================================================================
-// Uses a single fft_engine instance (1024-pt) reused 3 times:
-//   1. Forward FFT of signal
-//   2. Forward FFT of reference
-//   3. Inverse FFT of conjugate product
-// Conjugate multiply done via frequency_matched_filter (4-stage pipeline).
+// One fft_engine_axi_bridge (2048-pt) instance, reused 3 times per frame:
+//   1. Forward FFT of signal     (inverse=0)
+//   2. Forward FFT of reference  (inverse=0)
+//   3. Inverse FFT of product    (inverse=1)
+// Bridge wraps xfft_2048, which selects LogiCORE FFT v9.1 in synth/XSim
+// (FFT_USE_XILINX_IP defined) or the in-house fft_engine fallback in
+// iverilog. Conjugate multiply in frequency_matched_filter (4-stage pipeline).
 //
 // Buffer scheme (BRAM-inferrable):
-//   sig_buf[1024]:  ADC input -> signal FFT output
-//   ref_buf[1024]:  Reference input -> reference FFT output
-//   prod_buf[1024]: Conjugate multiply output -> IFFT output
+//   sig_buf[2048]:  ADC input -> signal FFT output
+//   ref_buf[2048]:  Reference input -> reference FFT output
+//   prod_buf[2048]: Conjugate multiply output -> IFFT output
 //
 // Memory access is INSIDE always @(posedge clk) blocks (no async reset)
-// using local blocking variables. This eliminates NBA race conditions
-// and enables Vivado BRAM inference (same pattern as fft_engine.v).
+// using local blocking variables. Eliminates NBA race conditions and
+// enables Vivado BRAM inference.
 //
 // BRAM read latency (1 cycle) is handled by "primed" flags:
 //   feed_primed  — for FFT feed operations
@@ -552,12 +103,12 @@ end
 //   out_primed   — for output streaming
 // ============================================================================
 
-localparam FFT_SIZE  = 1024;
-localparam ADDR_BITS = 10;
+localparam FFT_SIZE  = `RP_FFT_SIZE;    // 2048
+localparam ADDR_BITS = `RP_LOG2_FFT_SIZE; // 11
 
 // State encoding
 localparam [3:0] ST_IDLE     = 4'd0,
-                 ST_COLLECT  = 4'd1,   // Collect 1024 ADC + ref samples
+                 ST_COLLECT  = 4'd1,   // Collect FFT_SIZE ADC + ref samples
                  ST_SIG_FFT  = 4'd2,   // Forward FFT of signal
                  ST_SIG_CAP  = 4'd3,   // Capture signal FFT output
                  ST_REF_FFT  = 4'd4,   // Forward FFT of reference
@@ -565,34 +116,52 @@ localparam [3:0] ST_IDLE     = 4'd0,
                  ST_MULTIPLY = 4'd6,   // Conjugate multiply (pipelined)
                  ST_INV_FFT  = 4'd7,   // Inverse FFT of product
                  ST_INV_CAP  = 4'd8,   // Capture IFFT output
-                 ST_OUTPUT   = 4'd9,   // Stream 1024 results
+                 ST_OUTPUT   = 4'd9,   // Stream FFT_SIZE results
                  ST_DONE     = 4'd10;
 
 reg [3:0] state;
 
 // ============================================================================
 // DATA BUFFERS (block RAM) — declared here, accessed in BRAM port blocks
+// sig_buf / ref_buf hold the 16-bit FWD-FFT outputs (sat-truncated from the
+// 32-bit bridge output — FWD inputs are 16-bit ADC/ref so /N-scaled bin
+// magnitudes fit). prod_buf is 32-bit because it carries the conjugate-mult
+// Q30 product into the IFFT and the IFFT's 32-bit output back out (PR-O.7).
 // ============================================================================
 (* ram_style = "block" *) reg signed [15:0] sig_buf_i [0:FFT_SIZE-1];
 (* ram_style = "block" *) reg signed [15:0] sig_buf_q [0:FFT_SIZE-1];
 (* ram_style = "block" *) reg signed [15:0] ref_buf_i [0:FFT_SIZE-1];
 (* ram_style = "block" *) reg signed [15:0] ref_buf_q [0:FFT_SIZE-1];
-(* ram_style = "block" *) reg signed [15:0] prod_buf_i [0:FFT_SIZE-1];
-(* ram_style = "block" *) reg signed [15:0] prod_buf_q [0:FFT_SIZE-1];
+(* ram_style = "block" *) reg signed [31:0] prod_buf_i [0:FFT_SIZE-1];
+(* ram_style = "block" *) reg signed [31:0] prod_buf_q [0:FFT_SIZE-1];
 
 // BRAM read data (registered outputs from port blocks)
 reg signed [15:0] sig_rdata_i, sig_rdata_q;
 reg signed [15:0] ref_rdata_i, ref_rdata_q;
-reg signed [15:0] prod_rdata_i, prod_rdata_q;
+reg signed [31:0] prod_rdata_i, prod_rdata_q;
+
+// 32→16 saturating truncation for FWD-FFT capture into sig_buf/ref_buf and
+// for the final range_profile emission from the 32-bit IFFT output.
+function signed [15:0] sat_to_16;
+    input signed [31:0] val;
+    begin
+        if (val > 32'sd32767)
+            sat_to_16 = 16'sh7FFF;
+        else if (val < -32'sd32768)
+            sat_to_16 = 16'sh8000;
+        else
+            sat_to_16 = val[15:0];
+    end
+endfunction
 
 // ============================================================================
 // COUNTERS
 // ============================================================================
-reg [ADDR_BITS:0] collect_count;   // 0..1024 for sample collection
-reg [ADDR_BITS:0] feed_count;      // 0..1024 for feeding FFT engine
-reg [ADDR_BITS:0] cap_count;       // 0..1024 for capturing FFT output
-reg [ADDR_BITS:0] mult_count;      // 0..1024 for multiply feeding
-reg [ADDR_BITS:0] out_count;       // 0..1024 for output streaming
+reg [ADDR_BITS:0] collect_count;   // 0..FFT_SIZE for sample collection
+reg [ADDR_BITS:0] feed_count;      // 0..FFT_SIZE for feeding FFT engine
+reg [ADDR_BITS:0] cap_count;       // 0..FFT_SIZE for capturing FFT output
+reg [ADDR_BITS:0] mult_count;      // 0..FFT_SIZE for multiply feeding
+reg [ADDR_BITS:0] out_count;       // 0..FFT_SIZE for output streaming
 
 // BRAM read latency pipeline flags
 reg feed_primed;   // 1 = BRAM rdata valid for feed operations
@@ -602,22 +171,34 @@ reg out_primed;    // 1 = BRAM rdata valid for output reads
 // ============================================================================
 // FFT ENGINE INTERFACE (single instance, reused 3 times)
 // ============================================================================
+// PR-O.7: bridge widened to DATA_W=32. FWD passes sign-extend 16-bit ADC/ref
+// into 32-bit din; the IFFT pass feeds the 32-bit Q30 conjugate-mult product
+// directly. The bridge's 32-bit dout_re/im is sat-truncated to 16-bit before
+// sig_buf/ref_buf for FWD captures, and at the chain's range_profile output
+// for the IFFT capture.
 reg fft_start;
 reg fft_inverse;
-reg signed [15:0] fft_din_re, fft_din_im;
+reg signed [31:0] fft_din_re, fft_din_im;
 reg fft_din_valid;
-wire signed [15:0] fft_dout_re, fft_dout_im;
+wire signed [31:0] fft_dout_re, fft_dout_im;
 wire fft_dout_valid;
 wire fft_busy;
 wire fft_done;
 
-fft_engine #(
+// xfft_2048 (Xilinx LogiCORE FFT v9.1) via fft_engine_axi_bridge — preserves
+// the legacy fft_engine port surface so this call site stays a 1-line swap.
+// In synth + remote XSim: real Pipelined Streaming IP (~N + 150 cycles/pass,
+// closes RX-NEW-3 PRI budget). In iverilog: bridge falls through to the
+// in-house fft_engine batched fallback inside xfft_2048.v (~150K cycles/pass,
+// for unit coverage only — receiver-integration timing is meaningful only in
+// XSim with the real IP).
+fft_engine_axi_bridge #(
     .N(FFT_SIZE),
     .LOG2N(ADDR_BITS),
-    .DATA_W(16),
+    .DATA_W(32),
     .INTERNAL_W(32),
     .TWIDDLE_W(16),
-    .TWIDDLE_FILE("fft_twiddle_1024.mem")
+    .TWIDDLE_FILE("fft_twiddle_2048.mem")
 ) fft_inst (
     .clk(clk),
     .reset_n(reset_n),
@@ -636,10 +217,12 @@ fft_engine #(
 // ============================================================================
 // CONJUGATE MULTIPLY INTERFACE (frequency_matched_filter)
 // ============================================================================
+// PR-O.7: conj-mult output widened to 32-bit Q30; the IFFT consumes it
+// directly without re-truncation. Driven from sig_buf/ref_buf (16-bit Q15).
 reg signed [15:0] mf_sig_re, mf_sig_im;
 reg signed [15:0] mf_ref_re, mf_ref_im;
 reg mf_valid_in;
-wire signed [15:0] mf_out_re, mf_out_im;
+wire signed [31:0] mf_out_re, mf_out_im;
 wire mf_valid_out;
 
 frequency_matched_filter mf_inst (
@@ -711,20 +294,22 @@ always @(posedge clk) begin : sig_bram_port
             else
                 addr = 0; // don't care, past last sample
         end
-        // Capture FFT output (write) — happens after feeding is done
+        // Capture FFT output (write) — sat-truncate 32→16 (FWD inputs are
+        // 16-bit ADC, /N-scaled output bins fit in 16-bit; saturation guards
+        // any pathological saturated tone case).
         if (fft_dout_valid && cap_count < FFT_SIZE) begin
             we      = 1'b1;
             addr    = cap_count[ADDR_BITS-1:0];
-            wdata_i = fft_dout_re;
-            wdata_q = fft_dout_im;
+            wdata_i = sat_to_16(fft_dout_re);
+            wdata_q = sat_to_16(fft_dout_im);
         end
     end
     ST_SIG_CAP: begin
         if (fft_dout_valid && cap_count < FFT_SIZE) begin
             we      = 1'b1;
             addr    = cap_count[ADDR_BITS-1:0];
-            wdata_i = fft_dout_re;
-            wdata_q = fft_dout_im;
+            wdata_i = sat_to_16(fft_dout_re);
+            wdata_q = sat_to_16(fft_dout_im);
         end
     end
     ST_MULTIPLY: begin
@@ -775,16 +360,16 @@ always @(posedge clk) begin : ref_bram_port
         if (adc_valid) begin
             we      = 1'b1;
             addr    = 0;
-            wdata_i = $signed(long_chirp_real);
-            wdata_q = $signed(long_chirp_imag);
+            wdata_i = $signed(ref_chirp_real);
+            wdata_q = $signed(ref_chirp_imag);
         end
     end
     ST_COLLECT: begin
         if (adc_valid && collect_count < FFT_SIZE) begin
             we      = 1'b1;
             addr    = collect_count[ADDR_BITS-1:0];
-            wdata_i = $signed(long_chirp_real);
-            wdata_q = $signed(long_chirp_imag);
+            wdata_i = $signed(ref_chirp_real);
+            wdata_q = $signed(ref_chirp_imag);
         end
     end
     ST_REF_FFT: begin
@@ -796,20 +381,20 @@ always @(posedge clk) begin : ref_bram_port
             else
                 addr = 0;
         end
-        // Capture FFT output
+        // Capture FFT output — sat-truncate 32→16 (see ST_SIG_FFT comment).
         if (fft_dout_valid && cap_count < FFT_SIZE) begin
             we      = 1'b1;
             addr    = cap_count[ADDR_BITS-1:0];
-            wdata_i = fft_dout_re;
-            wdata_q = fft_dout_im;
+            wdata_i = sat_to_16(fft_dout_re);
+            wdata_q = sat_to_16(fft_dout_im);
         end
     end
     ST_REF_CAP: begin
         if (fft_dout_valid && cap_count < FFT_SIZE) begin
             we      = 1'b1;
             addr    = cap_count[ADDR_BITS-1:0];
-            wdata_i = fft_dout_re;
-            wdata_q = fft_dout_im;
+            wdata_i = sat_to_16(fft_dout_re);
+            wdata_q = sat_to_16(fft_dout_im);
         end
     end
     ST_MULTIPLY: begin
@@ -847,7 +432,7 @@ end
 always @(posedge clk) begin : prod_bram_port
     reg                    we;
     reg  [ADDR_BITS-1:0]   addr;
-    reg  signed [15:0]     wdata_i, wdata_q;
+    reg  signed [31:0]     wdata_i, wdata_q;
 
     // Defaults
     we      = 1'b0;
@@ -857,7 +442,7 @@ always @(posedge clk) begin : prod_bram_port
 
     case (state)
     ST_MULTIPLY: begin
-        // Capture conjugate multiply output
+        // Capture conjugate multiply output — full 32-bit Q30 (PR-O.7).
         if (mf_valid_out && cap_count < FFT_SIZE) begin
             we      = 1'b1;
             addr    = cap_count[ADDR_BITS-1:0];
@@ -874,7 +459,8 @@ always @(posedge clk) begin : prod_bram_port
             else
                 addr = 0;
         end
-        // Capture IFFT output
+        // Capture IFFT output — 32-bit. Saturation to 16-bit happens at the
+        // chain output (out_i_reg/out_q_reg), not here.
         if (fft_dout_valid && cap_count < FFT_SIZE) begin
             we      = 1'b1;
             addr    = cap_count[ADDR_BITS-1:0];
@@ -968,7 +554,7 @@ always @(posedge clk or negedge reset_n) begin
         end
 
         // ================================================================
-        // COLLECT: Gather 1024 ADC + reference samples
+        // COLLECT: Gather 2048 ADC + reference samples
         // Writes happen in sig/ref BRAM ports (they see state==ST_COLLECT)
         // ================================================================
         ST_COLLECT: begin
@@ -977,7 +563,7 @@ always @(posedge clk or negedge reset_n) begin
             end
 
             if (collect_count == FFT_SIZE) begin
-                // All 1024 samples collected — start signal FFT
+                // All 2048 samples collected — start signal FFT
                 state       <= ST_SIG_FFT;
                 fft_start   <= 1'b1;
                 fft_inverse <= 1'b0;  // Forward FFT
@@ -993,7 +579,8 @@ always @(posedge clk or negedge reset_n) begin
         // data available in sig_rdata_i/q next cycle.
         // ================================================================
         ST_SIG_FFT: begin
-            // Feed phase: read sig_buf -> fft_din
+            // Feed phase: read sig_buf -> fft_din. sig_buf is 16-bit;
+            // sign-extend to the bridge's 32-bit din.
             if (feed_count < FFT_SIZE) begin
                 if (!feed_primed) begin
                     // Pre-read cycle: address presented to BRAM, wait 1 cycle
@@ -1002,15 +589,15 @@ always @(posedge clk or negedge reset_n) begin
                     // fft_din_valid stays 0 (default)
                 end else begin
                     // Primed: BRAM rdata is valid for previous address
-                    fft_din_re    <= sig_rdata_i;
-                    fft_din_im    <= sig_rdata_q;
+                    fft_din_re    <= {{16{sig_rdata_i[15]}}, sig_rdata_i};
+                    fft_din_im    <= {{16{sig_rdata_q[15]}}, sig_rdata_q};
                     fft_din_valid <= 1'b1;
                     feed_count    <= feed_count + 1;
                 end
             end else if (feed_count == FFT_SIZE && feed_primed) begin
                 // Last sample: BRAM rdata has data for address 1023
-                fft_din_re    <= sig_rdata_i;
-                fft_din_im    <= sig_rdata_q;
+                fft_din_re    <= {{16{sig_rdata_i[15]}}, sig_rdata_i};
+                fft_din_im    <= {{16{sig_rdata_q[15]}}, sig_rdata_q};
                 fft_din_valid <= 1'b1;
                 feed_count    <= feed_count + 1; // -> 1025, stops feeding
             end
@@ -1046,20 +633,21 @@ always @(posedge clk or negedge reset_n) begin
         // REF_FFT: Feed reference buffer to FFT engine (forward)
         // ================================================================
         ST_REF_FFT: begin
-            // Feed phase: read ref_buf -> fft_din
+            // Feed phase: read ref_buf -> fft_din. ref_buf is 16-bit;
+            // sign-extend to the bridge's 32-bit din.
             if (feed_count < FFT_SIZE) begin
                 if (!feed_primed) begin
                     feed_primed <= 1'b1;
                     feed_count  <= feed_count + 1;
                 end else begin
-                    fft_din_re    <= ref_rdata_i;
-                    fft_din_im    <= ref_rdata_q;
+                    fft_din_re    <= {{16{ref_rdata_i[15]}}, ref_rdata_i};
+                    fft_din_im    <= {{16{ref_rdata_q[15]}}, ref_rdata_q};
                     fft_din_valid <= 1'b1;
                     feed_count    <= feed_count + 1;
                 end
             end else if (feed_count == FFT_SIZE && feed_primed) begin
-                fft_din_re    <= ref_rdata_i;
-                fft_din_im    <= ref_rdata_q;
+                fft_din_re    <= {{16{ref_rdata_i[15]}}, ref_rdata_i};
+                fft_din_im    <= {{16{ref_rdata_q[15]}}, ref_rdata_q};
                 fft_din_valid <= 1'b1;
                 feed_count    <= feed_count + 1;
             end
@@ -1091,7 +679,7 @@ always @(posedge clk or negedge reset_n) begin
         // ================================================================
         // MULTIPLY: Stream sig FFT and ref FFT through freq_matched_filter
         // Both sig_buf and ref_buf are read simultaneously (separate BRAM
-        // ports). Pipeline latency = 4 clocks. Feed 1024 pairs, then flush.
+        // ports). Pipeline latency = 4 clocks. Feed 2048 pairs, then flush.
         // ================================================================
         ST_MULTIPLY: begin
             if (mult_count < FFT_SIZE) begin
@@ -1180,7 +768,7 @@ always @(posedge clk or negedge reset_n) begin
         end
 
         // ================================================================
-        // OUTPUT: Stream 1024 range profile samples
+        // OUTPUT: Stream 2048 range profile samples
         // BRAM read latency: present address, data valid next cycle.
         // ================================================================
         ST_OUTPUT: begin
@@ -1190,15 +778,15 @@ always @(posedge clk or negedge reset_n) begin
                     out_primed <= 1'b1;
                     out_count  <= out_count + 1;
                 end else begin
-                    out_i_reg     <= prod_rdata_i;
-                    out_q_reg     <= prod_rdata_q;
+                    out_i_reg     <= sat_to_16(prod_rdata_i);
+                    out_q_reg     <= sat_to_16(prod_rdata_q);
                     out_valid_reg <= 1'b1;
                     out_count     <= out_count + 1;
                 end
             end else if (out_count == FFT_SIZE && out_primed) begin
                 // Last sample
-                out_i_reg     <= prod_rdata_i;
-                out_q_reg     <= prod_rdata_q;
+                out_i_reg     <= sat_to_16(prod_rdata_i);
+                out_q_reg     <= sat_to_16(prod_rdata_q);
                 out_valid_reg <= 1'b1;
                 out_count     <= out_count + 1;
             end else begin
@@ -1242,6 +830,5 @@ initial begin
     end
 end
 
-`endif
 
 endmodule

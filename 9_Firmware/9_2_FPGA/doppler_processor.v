@@ -1,44 +1,62 @@
 `timescale 1ns / 1ps
 
 // ============================================================================
-// doppler_processor.v — Staggered-PRF Doppler Processor (CORRECTED)
+// doppler_processor.v — Multi-subframe Doppler Processor (chirp-v2 PR-F)
 // ============================================================================
 //
 // ARCHITECTURE:
-//   This module implements dual 16-point FFTs for the AERIS-10 staggered-PRF
-//   waveform. The radar transmits 16 long-PRI chirps followed by 16 short-PRI
-//   chirps per frame (32 total). Rather than a single 32-point FFT over the
-//   non-uniformly sampled frame (which is signal-processing invalid), this
-//   module processes each sub-frame independently:
+//   Processes NUM_SUBFRAMES = CHIRPS_PER_FRAME / CHIRPS_PER_SUBFRAME independent
+//   16-point FFTs per range bin. The chirp-v2 production build runs three
+//   sub-frames (SHORT, MEDIUM, LONG) at 16 chirps each = 48 chirps per frame:
 //
-//     Sub-frame 0 (long PRI):  chirps 0..15  → 16-pt windowed FFT
-//     Sub-frame 1 (short PRI): chirps 16..31 → 16-pt windowed FFT
+//     Sub-frame 0: chirps  0..15 → 16-pt windowed FFT  (SHORT in chirp-v2)
+//     Sub-frame 1: chirps 16..31 → 16-pt windowed FFT  (MEDIUM in chirp-v2)
+//     Sub-frame 2: chirps 32..47 → 16-pt windowed FFT  (LONG  in chirp-v2)
 //
-//   Each sub-frame produces 16 Doppler bins per range bin. The outputs are
-//   tagged with a sub_frame bit and the 4-bit bin index is packed into the
-//   existing 5-bit doppler_bin port as {sub_frame, bin[3:0]}.
+//   Each sub-frame produces 16 Doppler bins per range bin. Outputs are tagged
+//   with the 2-bit sub_frame index and the 4-bit bin index is packed into the
+//   6-bit doppler_bin port as {sub_frame[1:0], bin[3:0]}.
 //
-//   This architecture enables downstream staggered-PRF ambiguity resolution:
-//   the same target velocity maps to DIFFERENT Doppler bins at different PRIs,
-//   and comparing the two sub-frame results resolves velocity ambiguity.
+//   Legacy 2-subframe golden-vector tests (tb_doppler_realdata,
+//   tb_fullchain_realdata) override CHIRPS_PER_FRAME=32 + CHIRPS_PER_SUBFRAME=16
+//   to make NUM_SUBFRAMES=2; the FSM generalises cleanly. doppler_bin still
+//   reports 6 bits there with the high bit always zero.
 //
-// INTERFACE COMPATIBILITY:
-//   The port list is a superset of the original module. Existing instantiations
-//   that don't connect `sub_frame` will still work. The FORMAL ports are
-//   retained. CHIRPS_PER_FRAME must be 32 (16 per sub-frame).
+//   Staggered-PRF ambiguity resolution is host-side (see v7/processing.py
+//   unfold_velocity_crt under PR-Q). Three distinct PRIs in production —
+//   SHORT 175 µs, MEDIUM 161 µs, LONG 167 µs — give the host enough info
+//   to run 3-PRI Chinese-Remainder unfolding on Doppler aliases beyond the
+//   per-sub-frame ±~41 m/s unambiguous range. doppler_bin's high two bits
+//   carry the sub_frame ID so the host can group detections by source.
 //
 // WINDOW:
-//   16-point Hamming window (Q15), symmetric. Computed as:
-//     w[n] = 0.54 - 0.46 * cos(2*pi*n/15), n=0..15
+//   16-point Dolph-Chebyshev, 60 dB equiripple sidelobes (PR-M).
+//   Chosen for counter-UAS Doppler processing where strong clutter
+//   residual from MTI can leak into adjacent Doppler bins via window
+//   sidelobes; -60 dB rejection beats sym Hamming (-40 dB) by 20 dB at
+//   a 0.37 dB in-bin SNR cost and ~10 % wider main lobe.
+//   Coefficients: scipy.signal.windows.chebwin(16, at=60, sym=True) in
+//   Q15 (round(w * 32767)). Mirrored in fpga_model.WINDOW_COEFF.
 // ============================================================================
 
+`include "radar_params.vh"
+
+// ----------------------------------------------------------------------------
+// [RX-D FIX] RANGE_BINS and range_bin port now scale with `RP_MAX_OUTPUT_BINS
+// and `RP_RANGE_BIN_WIDTH_MAX (auto-conditional on SUPPORT_LONG_RANGE).
+//   50T  (no SUPPORT_LONG_RANGE): 512 bins / 9-bit  — 3 km only
+//   200T (SUPPORT_LONG_RANGE):    4096 bins / 12-bit — 3 km and 20 km
+// In 3 km mode the upstream produces 512 bins (uses bins 0..511 only on 200T).
+// In 20 km mode the upstream produces 4096 bins, which the BRAMs and counters
+// can now represent without aliasing.
+// ----------------------------------------------------------------------------
 module doppler_processor_optimized #(
-    parameter DOPPLER_FFT_SIZE   = 16,     // FFT size per sub-frame (was 32)
-    parameter RANGE_BINS         = 64,
-    parameter CHIRPS_PER_FRAME   = 32,     // Total chirps in frame (16+16)
-    parameter CHIRPS_PER_SUBFRAME = 16,    // Chirps per sub-frame
-    parameter WINDOW_TYPE        = 0,      // 0=Hamming, 1=Rectangular
-    parameter DATA_WIDTH         = 16
+    parameter DOPPLER_FFT_SIZE   = `RP_DOPPLER_FFT_SIZE,    // 16
+    parameter RANGE_BINS         = `RP_MAX_OUTPUT_BINS,     // 512 (50T) / 4096 (200T)
+    parameter CHIRPS_PER_FRAME   = `RP_CHIRPS_PER_FRAME,    // 48 (PR-F); legacy TBs override to 32
+    parameter CHIRPS_PER_SUBFRAME = `RP_CHIRPS_PER_SUBFRAME, // 16
+    parameter WINDOW_TYPE        = 0,      // 0=Dolph-Chebyshev 60 dB, 1=Rectangular
+    parameter DATA_WIDTH         = `RP_DATA_WIDTH           // 16
 )(
     input wire clk,
     input wire reset_n,
@@ -47,9 +65,9 @@ module doppler_processor_optimized #(
     input wire new_chirp_frame,
     output reg [31:0] doppler_output,
     output reg doppler_valid,
-    output reg [4:0] doppler_bin,      // {sub_frame, bin[3:0]}
-    output reg [5:0] range_bin,
-    output reg sub_frame,              // 0=long PRI, 1=short PRI
+    output reg [`RP_DOPPLER_BIN_WIDTH-1:0] doppler_bin,    // 6-bit {sub_frame[1:0], bin[3:0]}
+    output reg [`RP_RANGE_BIN_WIDTH_MAX-1:0] range_bin,    // 9-bit (50T) / 12-bit (200T)
+    output reg [`RP_SUBFRAME_ID_WIDTH-1:0] sub_frame,      // 2-bit subframe index
     output wire processing_active,
     output wire frame_complete,
     output reg [3:0] status
@@ -57,47 +75,48 @@ module doppler_processor_optimized #(
 `ifdef FORMAL
     ,
     output wire [2:0]  fv_state,
-    output wire [10:0] fv_mem_write_addr,
-    output wire [10:0] fv_mem_read_addr,
-    output wire [5:0]  fv_write_range_bin,
-    output wire [4:0]  fv_write_chirp_index,
-    output wire [5:0]  fv_read_range_bin,
-    output wire [4:0]  fv_read_doppler_index,
+    output wire [`RP_DOPPLER_MEM_ADDR_W-1:0] fv_mem_write_addr,
+    output wire [`RP_DOPPLER_MEM_ADDR_W-1:0] fv_mem_read_addr,
+    output wire [`RP_RANGE_BIN_WIDTH_MAX-1:0]     fv_write_range_bin,
+    output wire [5:0]  fv_write_chirp_index,
+    output wire [`RP_RANGE_BIN_WIDTH_MAX-1:0]     fv_read_range_bin,
+    output wire [5:0]  fv_read_doppler_index,
     output wire [9:0]  fv_processing_timeout,
     output wire        fv_frame_buffer_full,
     output wire        fv_mem_we,
-    output wire [10:0] fv_mem_waddr_r
+    output wire [`RP_DOPPLER_MEM_ADDR_W-1:0] fv_mem_waddr_r
 `endif
 );
 
+// Derived: number of sub-frames in the current configuration. Production
+// build = 3 (SHORT/MEDIUM/LONG @ 16 chirps each = 48 frame). Legacy TBs
+// override CHIRPS_PER_FRAME=32 to get NUM_SUBFRAMES=2 for golden compat.
+localparam NUM_SUBFRAMES = CHIRPS_PER_FRAME / CHIRPS_PER_SUBFRAME;
+
 // ==============================================
-// Window Coefficients — 16-point Hamming (Q15)
+// Window Coefficients — 16-pt Dolph-Chebyshev 60 dB (Q15, sym)
 // ==============================================
-// w[n] = 0.54 - 0.46 * cos(2*pi*n/15), n=0..15
-// Symmetric: w[n] = w[15-n]
 reg [DATA_WIDTH-1:0] window_coeff [0:15];
 
 integer w;
 initial begin
     if (WINDOW_TYPE == 0) begin
-        // 16-point Hamming window, Q15 format
-        // Computed: round(32767 * (0.54 - 0.46*cos(2*pi*n/15)))
-        window_coeff[0]  = 16'h0A3D;  // 0.0800 * 32767 = 2621
-        window_coeff[1]  = 16'h0E5C;  // 0.1116 * 32767 = 3676
-        window_coeff[2]  = 16'h1B6D;  // 0.2138 * 32767 = 7021
-        window_coeff[3]  = 16'h3088;  // 0.3790 * 32767 = 12424
-        window_coeff[4]  = 16'h4B33;  // 0.5868 * 32767 = 19251
-        window_coeff[5]  = 16'h6573;  // 0.7930 * 32767 = 25971
-        window_coeff[6]  = 16'h7642;  // 0.9245 * 32767 = 30274
-        window_coeff[7]  = 16'h7F62;  // 0.9932 * 32767 = 32610
-        window_coeff[8]  = 16'h7F62;  // symmetric
-        window_coeff[9]  = 16'h7642;
-        window_coeff[10] = 16'h6573;
-        window_coeff[11] = 16'h4B33;
-        window_coeff[12] = 16'h3088;
-        window_coeff[13] = 16'h1B6D;
-        window_coeff[14] = 16'h0E5C;
-        window_coeff[15] = 16'h0A3D;
+        window_coeff[0]  = 16'h0315;  //   789  (edge)
+        window_coeff[1]  = 16'h0A1A;  //  2586
+        window_coeff[2]  = 16'h1757;  //  5975
+        window_coeff[3]  = 16'h2B35;  // 11061
+        window_coeff[4]  = 16'h440C;  // 17420
+        window_coeff[5]  = 16'h5DF2;  // 24050
+        window_coeff[6]  = 16'h739E;  // 29598
+        window_coeff[7]  = 16'h7FFF;  // 32767  (peak)
+        window_coeff[8]  = 16'h7FFF;  // 32767  symmetric: w[n] = w[15-n]
+        window_coeff[9]  = 16'h739E;
+        window_coeff[10] = 16'h5DF2;
+        window_coeff[11] = 16'h440C;
+        window_coeff[12] = 16'h2B35;
+        window_coeff[13] = 16'h1757;
+        window_coeff[14] = 16'h0A1A;
+        window_coeff[15] = 16'h0315;
     end else begin
         for (w = 0; w < 16; w = w + 1) begin
             window_coeff[w] = 16'h7FFF;
@@ -115,16 +134,27 @@ localparam MEM_DEPTH = RANGE_BINS * CHIRPS_PER_FRAME;
 // ==============================================
 // Control Registers
 // ==============================================
-reg [5:0] write_range_bin;
-reg [4:0] write_chirp_index;
-reg [5:0] read_range_bin;
-reg [4:0] read_doppler_index;
+reg [`RP_RANGE_BIN_WIDTH_MAX-1:0] write_range_bin;
+reg [5:0] write_chirp_index;          // 6-bit: 0..47 (PR-F)
+reg [`RP_RANGE_BIN_WIDTH_MAX-1:0] read_range_bin;
+reg [5:0] read_doppler_index;         // 6-bit (PR-F)
 reg frame_buffer_full;
 reg [9:0] chirps_received;
 reg [1:0] chirp_state;
 
+// AUDIT-S3 fix: arm-on-frame-start gating. Set when frame_start_pulse arrives
+// in S_IDLE; cleared when the FSM transitions to S_ACCUMULATE. Prevents stale
+// data_valid from prior MF pipeline residue from advancing S_IDLE → S_ACCUMULATE
+// before the new frame is officially started, which would write the first
+// sample(s) into addr 0 of the previous frame's buffer if write_chirp_index
+// happened to be non-zero. The pointer-reset invariant (line 287-288 always
+// zeros pointers at end of S_ACCUMULATE) makes this race benign in current
+// operation, but the gate makes the FSM robust against future code paths
+// that might leave pointers stale on entry to S_IDLE.
+reg frame_armed;
+
 // Sub-frame tracking
-reg current_sub_frame;   // 0=processing long, 1=processing short
+reg [`RP_SUBFRAME_ID_WIDTH-1:0] current_sub_frame;  // 2-bit (PR-F): 0..NUM_SUBFRAMES-1
 
 // ==============================================
 // FFT Interface
@@ -147,8 +177,8 @@ wire fft_output_last;
 // ==============================================
 // Addressing
 // ==============================================
-wire [10:0] mem_write_addr;
-wire [10:0] mem_read_addr;
+wire [`RP_DOPPLER_MEM_ADDR_W-1:0] mem_write_addr;
+wire [`RP_DOPPLER_MEM_ADDR_W-1:0] mem_read_addr;
 
 assign mem_write_addr = (write_chirp_index * RANGE_BINS) + write_range_bin;
 assign mem_read_addr = (read_doppler_index * RANGE_BINS) + read_range_bin;
@@ -180,7 +210,7 @@ reg [9:0] processing_timeout;
 
 // Memory write enable and data signals
 reg mem_we;
-reg [10:0] mem_waddr_r;
+reg [`RP_DOPPLER_MEM_ADDR_W-1:0] mem_waddr_r;
 reg [DATA_WIDTH-1:0] mem_wdata_i, mem_wdata_q;
 
 // Memory read data
@@ -235,6 +265,7 @@ always @(posedge clk or negedge reset_n) begin
         range_bin <= 0;
         sub_frame <= 0;
         current_sub_frame <= 0;
+        frame_armed <= 0;
     end else begin
         doppler_valid <= 0;
         fft_input_valid <= 0;
@@ -251,14 +282,24 @@ always @(posedge clk or negedge reset_n) begin
                     write_range_bin <= 0;
                     frame_buffer_full <= 0;
                     chirps_received <= 0;
+                    frame_armed <= 1;     // AUDIT-S3: arm on frame_start_pulse
                 end
-                
-                if (data_valid && !frame_buffer_full) begin
+
+                // AUDIT-S3 fix: only transition to S_ACCUMULATE when armed,
+                // i.e., when this frame has been officially started by a
+                // frame_start_pulse. Pre-fix code accepted any data_valid in
+                // S_IDLE and could race with a missing/late frame_start_pulse.
+                // (frame_start_pulse || frame_armed) admits the same-cycle case
+                // where both pulse and data_valid arrive together — write to
+                // addr 0 still resolves correctly because the BRAM write block
+                // uses the same gate.
+                if ((frame_start_pulse || frame_armed) && data_valid && !frame_buffer_full) begin
                     state <= S_ACCUMULATE;
                     write_range_bin <= 1;
+                    frame_armed <= 0;     // disarm; S_ACCUMULATE handles its own pointers
                 end
             end
-            
+
             S_ACCUMULATE: begin
                 if (data_valid) begin
                     if (write_range_bin < RANGE_BINS - 1) begin
@@ -332,20 +373,17 @@ always @(posedge clk or negedge reset_n) begin
             end
             
             S_OUTPUT: begin
-                if (current_sub_frame == 0) begin
-                    // Just finished long PRI sub-frame — now do short PRI
-                    current_sub_frame <= 1;
+                if (current_sub_frame < NUM_SUBFRAMES - 1) begin
+                    // Advance to next sub-frame; same range bin, next FFT
+                    current_sub_frame <= current_sub_frame + 1;
                     fft_sample_counter <= 0;
                     state <= S_PRE_READ;
-                    // read_range_bin stays the same, read_doppler_index
-                    // will be set to CHIRPS_PER_SUBFRAME in Block 2
                 end else begin
-                    // Finished both sub-frames for this range bin
+                    // Finished all NUM_SUBFRAMES for this range bin
                     current_sub_frame <= 0;
                     if (read_range_bin < RANGE_BINS - 1) begin
                         fft_sample_counter <= 0;
                         state <= S_PRE_READ;
-                        // read_range_bin incremented in Block 2
                     end else begin
                         state <= S_IDLE;
                         frame_buffer_full <= 0;
@@ -382,14 +420,19 @@ always @(posedge clk) begin
         
         case (state)
             S_IDLE: begin
-                if (data_valid && !frame_buffer_full) begin
+                // AUDIT-S3 fix: gate BRAM write on frame_armed so stale
+                // data_valid arriving before frame_start_pulse cannot
+                // overwrite addr 0 of the buffer. Same gate as the FSM's
+                // S_IDLE → S_ACCUMULATE transition above, so the two blocks
+                // stay coherent.
+                if ((frame_start_pulse || frame_armed) && data_valid && !frame_buffer_full) begin
                     mem_we      <= 1;
                     mem_waddr_r <= mem_write_addr;
                     mem_wdata_i <= range_data[15:0];
                     mem_wdata_q <= range_data[31:16];
                 end
             end
-            
+
             S_ACCUMULATE: begin
                 if (data_valid) begin
                     mem_we      <= 1;
@@ -407,12 +450,9 @@ always @(posedge clk) begin
             end
             
             S_PRE_READ: begin
-                // Set read_doppler_index to first chirp of current sub-frame + 1
-                // (because address is presented this cycle, data arrives next)
-                if (current_sub_frame == 0)
-                    read_doppler_index <= 1;  // Long PRI: chirps 0..15
-                else
-                    read_doppler_index <= CHIRPS_PER_SUBFRAME + 1;  // Short PRI: chirps 16..31
+                // First chirp of current sub-frame + 1 (address-then-data pipe).
+                // Generalised: chirp_base = current_sub_frame * CHIRPS_PER_SUBFRAME.
+                read_doppler_index <= current_sub_frame * CHIRPS_PER_SUBFRAME + 6'd1;
 
                 // BREG priming: window coeff for sample 0
                 window_val_reg <= $signed(window_coeff[0]);
@@ -425,13 +465,7 @@ always @(posedge clk) begin
                     mult_q_raw <= $signed(mem_rdata_q) * window_val_reg;
                     window_val_reg <= $signed(window_coeff[1]);
                     // Advance to chirp base+2
-                    if (current_sub_frame == 0)
-                        read_doppler_index <= (2 < CHIRPS_PER_SUBFRAME) ? 2
-                                              : CHIRPS_PER_SUBFRAME - 1;
-                    else
-                        read_doppler_index <= (CHIRPS_PER_SUBFRAME + 2 < CHIRPS_PER_FRAME)
-                                              ? CHIRPS_PER_SUBFRAME + 2
-                                              : CHIRPS_PER_FRAME - 1;
+                    read_doppler_index <= current_sub_frame * CHIRPS_PER_SUBFRAME + 6'd2;
                 end else if (fft_sample_counter == 1) begin
                     mult_i <= mult_i_raw;
                     mult_q <= mult_q_raw;
@@ -440,14 +474,7 @@ always @(posedge clk) begin
                     if (2 < CHIRPS_PER_SUBFRAME)
                         window_val_reg <= $signed(window_coeff[2]);
                     // Advance to chirp base+3
-                    begin : advance_chirp3
-                        reg [4:0] next_chirp;
-                        next_chirp = (current_sub_frame == 0) ? 3 : CHIRPS_PER_SUBFRAME + 3;
-                        if (next_chirp < CHIRPS_PER_FRAME)
-                            read_doppler_index <= next_chirp;
-                        else
-                            read_doppler_index <= CHIRPS_PER_FRAME - 1;
-                    end
+                    read_doppler_index <= current_sub_frame * CHIRPS_PER_SUBFRAME + 6'd3;
                 end else if (fft_sample_counter <= CHIRPS_PER_SUBFRAME + 1) begin
                     // Steady state
                     fft_input_i <= (mult_i + (1 << 14)) >>> 15;
@@ -465,39 +492,45 @@ always @(posedge clk) begin
                             if (win_idx < CHIRPS_PER_SUBFRAME)
                                 window_val_reg <= $signed(window_coeff[win_idx]);
                         end
-                        // Advance BRAM read
-                        begin : advance_bram
-                            reg [4:0] chirp_offset;
-                            reg [4:0] chirp_base;
-                            chirp_offset = fft_sample_counter[3:0] + 2;
-                            chirp_base = (current_sub_frame == 0) ? 0 : CHIRPS_PER_SUBFRAME;
-                            if (chirp_base + chirp_offset < CHIRPS_PER_FRAME)
-                                read_doppler_index <= chirp_base + chirp_offset;
-                            else
-                                read_doppler_index <= CHIRPS_PER_FRAME - 1;
+                        // Advance BRAM read: chirp_base + (counter + 2).
+                        // The last useful read is data[chirp_base + CPS-1], needed
+                        // by mult_i_raw at counter=CPS-1. Working back through the
+                        // 2-cycle BRAM-then-multiply pipeline, the last NBA that
+                        // matters is at counter = CPS-3 (= 13 for CPS=16) which
+                        // schedules read of base+CPS-1. After that, advancing
+                        // would address chirp base+CPS or base+CPS+1 — past the
+                        // end of the highest sub-frame's data window (e.g. chirps
+                        // 48 / 49 with sub_frame=2 in a 48-chirp frame), which is
+                        // outside MEM_DEPTH = RANGE_BINS * CHIRPS_PER_FRAME. The
+                        // would-be values are never consumed, but the reads
+                        // would still drive an out-of-range mem_read_addr. Stop
+                        // the read pointer at the last useful chirp instead.
+                        if (fft_sample_counter <= CHIRPS_PER_SUBFRAME - 3) begin
+                            read_doppler_index <= current_sub_frame * CHIRPS_PER_SUBFRAME
+                                                  + {2'd0, fft_sample_counter[3:0]} + 6'd2;
                         end
                     end
 
                     if (fft_sample_counter == CHIRPS_PER_SUBFRAME + 1) begin
-                        // Reset read index for potential next operation
-                        if (current_sub_frame == 0)
-                            read_doppler_index <= CHIRPS_PER_SUBFRAME;  // Ready for short sub-frame
+                        // Reset read index for the next sub-frame (or wrap to 0
+                        // when we've finished all NUM_SUBFRAMES).
+                        if (current_sub_frame < NUM_SUBFRAMES - 1)
+                            read_doppler_index <= (current_sub_frame + 6'd1) * CHIRPS_PER_SUBFRAME;
                         else
-                            read_doppler_index <= 0;
+                            read_doppler_index <= 6'd0;
                     end
                 end
             end
 
             S_OUTPUT: begin
-                if (current_sub_frame == 0) begin
-                    // Transitioning to short PRI sub-frame
-                    // Set read_doppler_index to start of short sub-frame
-                    read_doppler_index <= CHIRPS_PER_SUBFRAME;
+                if (current_sub_frame < NUM_SUBFRAMES - 1) begin
+                    // Transitioning to next sub-frame for the same range bin.
+                    read_doppler_index <= (current_sub_frame + 6'd1) * CHIRPS_PER_SUBFRAME;
                 end else begin
-                    // Both sub-frames done
+                    // All sub-frames done for this range bin
                     if (read_range_bin < RANGE_BINS - 1) begin
                         read_range_bin     <= read_range_bin + 1;
-                        read_doppler_index <= 0;  // Next range bin starts with long sub-frame
+                        read_doppler_index <= 6'd0;  // Next range bin starts with sub-frame 0
                     end
                 end
             end
@@ -531,6 +564,11 @@ xfft_16 fft_inst (
 // Status Outputs
 // ==============================================
 assign processing_active = (state != S_IDLE);
+// NOTE: frame_complete is a LEVEL, not a pulse. It is high whenever the
+// doppler processor is idle with no buffered frame. radar_receiver_final.v
+// converts this to a single-cycle rising-edge pulse before routing to
+// downstream consumers (USB FT2232H, AGC, CFAR). Do NOT connect this
+// level output directly to modules that expect a pulse.
 assign frame_complete = (state == S_IDLE && frame_buffer_full == 0);
 
 endmodule

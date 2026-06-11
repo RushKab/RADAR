@@ -2,7 +2,7 @@
 v7.dashboard — Main application window for the PLFM Radar GUI V7.
 
 RadarDashboard is a QMainWindow with six tabs:
-  1. Main View   — Range-Doppler matplotlib canvas (64x32), device combos,
+  1. Main View   — Range-Doppler matplotlib canvas (512x48), device combos,
                    Start/Stop, targets table
   2. Map View    — Embedded Leaflet map + sidebar
   3. FPGA Control — Full FPGA register control panel (all 27 opcodes incl. AGC,
@@ -40,7 +40,8 @@ from PyQt6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QHeaderView,
     QPlainTextEdit, QStatusBar, QMessageBox,
 )
-from PyQt6.QtCore import Qt, QLocale, QTimer, pyqtSignal, pyqtSlot, QObject
+from PyQt6.QtCore import Qt, QLocale, QTimer, QSettings, pyqtSignal, pyqtSlot, QObject
+from PyQt6.QtGui import QColor
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
@@ -62,6 +63,8 @@ from .hardware import (
     StatusResponse,
     DataRecorder,
     STM32USBInterface,
+    NUM_RANGE_BINS,
+    NUM_DOPPLER_BINS,
 )
 from .processing import RadarProcessor, USBPacketParser
 from .workers import RadarDataWorker, GPSDataWorker, TargetSimulator, ReplayWorker
@@ -72,10 +75,6 @@ if TYPE_CHECKING:
     from .replay import ReplayEngine
 
 logger = logging.getLogger(__name__)
-
-# Frame dimensions from FPGA
-NUM_RANGE_BINS = 64
-NUM_DOPPLER_BINS = 32
 
 # Force C locale (period as decimal separator) for all QDoubleSpinBox instances.
 _C_LOCALE = QLocale(QLocale.Language.C)
@@ -89,12 +88,37 @@ def _make_dspin() -> QDoubleSpinBox:
     return sb
 
 
+# Confidence label colors for the targets table (PR-Q.7 / audit M-1).
+# CONFIRMED  green  — 3 sub-frames agreed via CRT
+# LIKELY     amber  — 2 of 3 sub-frames agreed
+# AMBIGUOUS  red    — only 1 sub-frame saw it; v_unamb-bounded reading
+# UNKNOWN    gray   — legacy 32-bin frame (no CRT was attempted)
+_CONFIDENCE_COLORS: dict[str, str] = {
+    "CONFIRMED": DARK_SUCCESS,
+    "LIKELY":    DARK_WARNING,
+    "AMBIGUOUS": DARK_ERROR,
+    "UNKNOWN":   DARK_TEXT,
+}
+
+
+def _confidence_display(confidence: str) -> tuple[str, QColor]:
+    """Map a RadarTarget.velocity_confidence string to (cell text, QColor).
+
+    AMBIGUOUS gets a leading "?" so it stands out in a long target list even
+    if the operator's eyes skip the color cue. Unknown confidence labels
+    (e.g. from a future model) fall back to "UNKNOWN" gray.
+    """
+    label = confidence if confidence in _CONFIDENCE_COLORS else "UNKNOWN"
+    text = f"? {label}" if label == "AMBIGUOUS" else label
+    return text, QColor(_CONFIDENCE_COLORS[label])
+
+
 # =============================================================================
 # Range-Doppler Canvas (matplotlib)
 # =============================================================================
 
 class RangeDopplerCanvas(FigureCanvasQTAgg):
-    """Matplotlib canvas showing the 64x32 Range-Doppler map with dark theme."""
+    """Matplotlib canvas showing the Range-Doppler map (NUM_RANGE_BINS x NUM_DOPPLER_BINS) with dark theme."""  # noqa: E501
 
     def __init__(self, _parent=None):
         fig = Figure(figsize=(10, 6), facecolor=DARK_BG)
@@ -106,7 +130,10 @@ class RangeDopplerCanvas(FigureCanvasQTAgg):
             extent=[0, NUM_DOPPLER_BINS, 0, NUM_RANGE_BINS], origin="lower",
         )
 
-        self.ax.set_title("Range-Doppler Map (64x32)", color=DARK_FG)
+        self.ax.set_title(
+            f"Range-Doppler Map ({NUM_RANGE_BINS}x{NUM_DOPPLER_BINS})",
+            color=DARK_FG,
+        )
         self.ax.set_xlabel("Doppler Bin", color=DARK_FG)
         self.ax.set_ylabel("Range Bin", color=DARK_FG)
         self.ax.tick_params(colors=DARK_FG)
@@ -180,6 +207,18 @@ class RadarDashboard(QMainWindow):
 
         # FPGA control parameter widgets
         self._param_spins: dict = {}  # opcode_hex -> QSpinBox
+
+        # PR-AB.b: BENCH-MODE persistent flag (advanced settings checkbox).
+        # OFF (default, production): AGC is ALWAYS-ON in MCU firmware; AGC
+        # Enable spinbox + Enable/Disable AGC buttons are hidden so an operator
+        # cannot send opcode 0x28 and confuse themselves about whether the MCU
+        # is honouring the register (it doesn't — see main.cpp #ifndef
+        # MCU_AGC_FORCE_DISABLED). A coloured "ALWAYS-ON" badge replaces them.
+        # ON: bench / debug build assumed, AGC controls are exposed; the user
+        # is expected to know the MCU is compiled with MCU_AGC_FORCE_DISABLED
+        # and that opcode 0x28 only sets the FPGA register (display-only).
+        self._qsettings = QSettings("AERIS-10", "RadarDashboardV7")
+        self._bench_mode: bool = bool(self._qsettings.value("bench_mode", False, type=bool))
 
         # AGC visualization history (ring buffers)
         self._agc_history_len = 256
@@ -300,7 +339,7 @@ class RadarDashboard(QMainWindow):
             QHeaderView::section {{
                 background-color: {DARK_HIGHLIGHT};
                 color: {DARK_FG};
-                padding: 6px;
+                padding: 6px 12px;
                 border: none;
                 border-right: 1px solid {DARK_BORDER};
                 border-bottom: 1px solid {DARK_BORDER};
@@ -347,6 +386,11 @@ class RadarDashboard(QMainWindow):
         self._create_agc_monitor_tab()
         self._create_diagnostics_tab()
         self._create_settings_tab()
+
+        # PR-AB.b: apply persisted BENCH-MODE state to AGC widget visibility.
+        # Has to run AFTER _create_fpga_control_tab (creates the AGC widgets)
+        # AND _create_settings_tab (creates the checkbox).
+        self._apply_bench_mode_visibility()
 
     # -----------------------------------------------------------------
     # TAB 1: Main View
@@ -485,14 +529,23 @@ class RadarDashboard(QMainWindow):
         tg_layout = QVBoxLayout(targets_group)
 
         self._targets_table_main = QTableWidget()
-        self._targets_table_main.setColumnCount(5)
+        self._targets_table_main.setColumnCount(6)
+        # Header text is abbreviated to fit comfortably under Stretch mode —
+        # "Velocity (m/s)" was the only header longer than the column it
+        # got, which clipped the leading 'V' against the section divider.
         self._targets_table_main.setHorizontalHeaderLabels([
-            "Range (m)", "Velocity (m/s)", "Magnitude", "SNR (dB)", "Track ID",
+            "Range (m)", "Vel (m/s)", "Confidence",
+            "Magnitude", "SNR (dB)", "Track ID",
         ])
         self._targets_table_main.setAlternatingRowColors(True)
         self._targets_table_main.setSelectionBehavior(
             QTableWidget.SelectionBehavior.SelectRows
         )
+        # Headers were rendering with the leading 'V' of "Velocity (m/s)"
+        # close enough to the column divider to look clipped. Stretch keeps
+        # all six columns visible without a horizontal scrollbar; the
+        # QHeaderView::section padding (6px 12px) gives the V daylight from
+        # the divider on the left.
         header = self._targets_table_main.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         tg_layout.addWidget(self._targets_table_main)
@@ -644,13 +697,9 @@ class RadarDashboard(QMainWindow):
         btn_mode_on.clicked.connect(lambda: self._send_fpga_cmd(0x01, 1))
         op_layout.addWidget(btn_mode_on)
 
-        btn_mode_off = QPushButton("Radar Mode Off")
-        btn_mode_off.clicked.connect(lambda: self._send_fpga_cmd(0x01, 0))
-        op_layout.addWidget(btn_mode_off)
-
-        btn_trigger = QPushButton("Trigger Chirp")
-        btn_trigger.clicked.connect(lambda: self._send_fpga_cmd(0x02, 1))
-        op_layout.addWidget(btn_trigger)
+        # PR-AB.b expanded: "Radar Mode Off" (opcode 0x01) and "Trigger Chirp"
+        # (opcode 0x02) buttons retired — the FPGA-side host_radar_mode and
+        # host_trigger_pulse registers are gone. Auto-scan is the only mode.
 
         # Stream Control (3-bit mask)
         self._add_fpga_param_row(op_layout, "Stream Control", 0x04, 7, 3,
@@ -731,13 +780,21 @@ class RadarDashboard(QMainWindow):
         grp_wf = QGroupBox("Waveform Timing")
         wf_layout = QVBoxLayout(grp_wf)
 
+        # PR-R / M-2: MEDIUM chirp+listen exposed (RTL has had 0x17/0x18 since
+        #  PR-G G2; defaults RP_DEF_MEDIUM_*_CYCLES_V2 = 500 / 15600 give
+        #  PRI = 161 us for the 3-PRI ladder).
+        # PR-R / M-7: CHIRPS_PER_ELEV default 32 -> 48 to match PR-F's
+        #  RP_CHIRPS_PER_FRAME = 48; FPGA latches `chirps_mismatch_error` for
+        #  any value other than 48, so the spinbox cannot offer 32 anymore.
         wf_params = [
-            ("Long Chirp Cycles",   0x10, 3000,  16, "0-65535, rst=3000"),
-            ("Long Listen Cycles",  0x11, 13700, 16, "0-65535, rst=13700"),
-            ("Guard Cycles",        0x12, 17540, 16, "0-65535, rst=17540"),
-            ("Short Chirp Cycles",  0x13, 50,    16, "0-65535, rst=50"),
-            ("Short Listen Cycles", 0x14, 17450, 16, "0-65535, rst=17450"),
-            ("Chirps Per Elevation", 0x15, 32,    6, "1-32, clamped"),
+            ("Long Chirp Cycles",    0x10, 3000,  16, "0-65535, rst=3000"),
+            ("Long Listen Cycles",   0x11, 13700, 16, "0-65535, rst=13700"),
+            ("Guard Cycles",         0x12, 17540, 16, "0-65535, rst=17540"),
+            ("Short Chirp Cycles",   0x13, 100,   16, "0-65535, rst=100 (1us @100MHz)"),
+            ("Short Listen Cycles",  0x14, 17400, 16, "0-65535, rst=17400 (175us PRI)"),
+            ("Medium Chirp Cycles",  0x17, 500,   16, "0-65535, rst=500 (5us @100MHz)"),
+            ("Medium Listen Cycles", 0x18, 15600, 16, "0-65535, rst=15600 (161us PRI)"),
+            ("Chirps Per Elevation", 0x15, 48,    6,  "must be 48 (RTL clamps)"),
         ]
         for label, opcode, default, bits, hint in wf_params:
             self._add_fpga_param_row(wf_layout, label, opcode, default, bits, hint)
@@ -754,12 +811,15 @@ class RadarDashboard(QMainWindow):
         grp_cfar = QGroupBox("Detection (CFAR)")
         cfar_layout = QVBoxLayout(grp_cfar)
 
+        # PR-R / M-2: CFAR_ALPHA_SOFT (0x2D) is the soft-tier (CAND) threshold
+        # of the 2-class CFAR; default RP_DEF_CFAR_ALPHA_SOFT = 0x18 (1.5 Q4.4).
         cfar_params = [
-            ("CFAR Enable",       0x25, 0,  1,  "0=off, 1=on"),
-            ("CFAR Guard Cells",  0x21, 2,  4,  "0-15, rst=2"),
-            ("CFAR Train Cells",  0x22, 8,  5,  "1-31, rst=8"),
-            ("CFAR Alpha (Q4.4)", 0x23, 48, 8,  "0-255, rst=0x30=3.0"),
-            ("CFAR Mode",         0x24, 0,  2,  "0=CA 1=GO 2=SO"),
+            ("CFAR Enable",            0x25, 0,  1,  "0=off, 1=on"),
+            ("CFAR Guard Cells",       0x21, 2,  4,  "0-15, rst=2"),
+            ("CFAR Train Cells",       0x22, 8,  5,  "1-31, rst=8"),
+            ("CFAR Alpha (Q4.4)",      0x23, 48, 8,  "0-255, rst=0x30=3.0"),
+            ("CFAR Alpha Soft (Q4.4)", 0x2D, 24, 8,  "0-255, rst=0x18=1.5"),
+            ("CFAR Mode",              0x24, 0,  2,  "0=CA 1=GO 2=SO"),
         ]
         for label, opcode, default, bits, hint in cfar_params:
             self._add_fpga_param_row(cfar_layout, label, opcode, default, bits, hint)
@@ -777,11 +837,51 @@ class RadarDashboard(QMainWindow):
         right_layout.addWidget(grp_cfar)
 
         # ── AGC (Automatic Gain Control) ──────────────────────────────
+        # PR-AB.b: The MCU's outer-loop AGC is ALWAYS-ON in production builds
+        # (compile-time policy, see main.cpp #ifndef MCU_AGC_FORCE_DISABLED).
+        # Bench/debug builds compile the AGC body out, and the runtime enable
+        # bit becomes meaningful only as an FPGA-side display register. We
+        # therefore hide the AGC Enable spinbox + Enable/Disable buttons in
+        # production (BENCH-MODE OFF) and show a "ALWAYS-ON" badge instead.
+        # Bench engineers tick the BENCH-MODE checkbox in Settings to expose
+        # the controls.
         grp_agc = QGroupBox("AGC (Auto Gain)")
         agc_layout = QVBoxLayout(grp_agc)
 
+        # Header row — exactly one of these is visible at a time:
+        #   production: ALWAYS-ON badge.
+        #   bench:      Enable/Disable AGC buttons (send opcode 0x28 with 0|1;
+        #               the bit's only valid values, so a spinbox would add
+        #               nothing but typo-risk).
+        # Tuning knobs sit below regardless, so the AGC group's "header"
+        # control is always at the top of the box.
+        self._agc_always_on_badge = QLabel(
+            "AGC: ALWAYS-ON (production policy — MCU runs every frame)"
+        )
+        # margin-bottom gives the badge breathing room above the first
+        # tuning row so it reads as a header rather than an inline control.
+        self._agc_always_on_badge.setStyleSheet(
+            f"background-color: {DARK_SUCCESS}; color: white; "
+            "padding: 6px; margin-bottom: 4px; "
+            "font-weight: bold; border-radius: 3px;"
+        )
+        self._agc_always_on_badge.setWordWrap(True)
+        agc_layout.addWidget(self._agc_always_on_badge)
+
+        self._agc_toggle_container = QWidget()
+        agc_toggle_inner = QHBoxLayout(self._agc_toggle_container)
+        agc_toggle_inner.setContentsMargins(0, 0, 0, 0)
+        self._btn_agc_on = QPushButton("Enable AGC")
+        self._btn_agc_on.clicked.connect(lambda: self._send_fpga_cmd(0x28, 1))
+        agc_toggle_inner.addWidget(self._btn_agc_on)
+        self._btn_agc_off = QPushButton("Disable AGC")
+        self._btn_agc_off.clicked.connect(lambda: self._send_fpga_cmd(0x28, 0))
+        agc_toggle_inner.addWidget(self._btn_agc_off)
+        agc_layout.addWidget(self._agc_toggle_container)
+
+        # Tuning knobs — always visible. Target/attack/decay/holdoff drive the
+        # FPGA inner-loop register fields regardless of the MCU AGC build flag.
         agc_params = [
-            ("AGC Enable",  0x28,   0,  1, "0=manual, 1=auto"),
             ("AGC Target",  0x29, 200,  8, "0-255, peak target"),
             ("AGC Attack",  0x2A,   1,  4, "0-15, atten step"),
             ("AGC Decay",   0x2B,   1,  4, "0-15, gain-up step"),
@@ -789,16 +889,6 @@ class RadarDashboard(QMainWindow):
         ]
         for label, opcode, default, bits, hint in agc_params:
             self._add_fpga_param_row(agc_layout, label, opcode, default, bits, hint)
-
-        # AGC quick toggles
-        agc_row = QHBoxLayout()
-        btn_agc_on = QPushButton("Enable AGC")
-        btn_agc_on.clicked.connect(lambda: self._send_fpga_cmd(0x28, 1))
-        agc_row.addWidget(btn_agc_on)
-        btn_agc_off = QPushButton("Disable AGC")
-        btn_agc_off.clicked.connect(lambda: self._send_fpga_cmd(0x28, 0))
-        agc_row.addWidget(btn_agc_off)
-        agc_layout.addLayout(agc_row)
 
         # AGC status readback labels
         agc_st_group = QGroupBox("AGC Status")
@@ -817,6 +907,41 @@ class RadarDashboard(QMainWindow):
         agc_layout.addWidget(agc_st_group)
 
         right_layout.addWidget(grp_agc)
+
+        # ── ADC (AD9484) ──────────────────────────────────────────────
+        # PR-R / M-3 + M-4: AD9484 has SPI tied off (CSB high) so all runtime
+        # control is via these two opcodes. PWDN is the physical AD9484
+        # power-down pin; FORMAT switches the DDC sign convention to match
+        # the SJ1 strap (offset-binary vs two's-complement).
+        grp_adc = QGroupBox("ADC (AD9484)")
+        adc_layout = QVBoxLayout(grp_adc)
+
+        # Power-down toggle (0x32). Two buttons rather than a spinbox so
+        # the operator cannot accidentally type a non-{0,1} value.
+        adc_pd_row = QHBoxLayout()
+        btn_adc_normal = QPushButton("ADC Normal")
+        btn_adc_normal.clicked.connect(lambda: self._send_fpga_cmd(0x32, 0))
+        adc_pd_row.addWidget(btn_adc_normal)
+        btn_adc_pd = QPushButton("ADC Power Down")
+        btn_adc_pd.clicked.connect(lambda: self._send_fpga_cmd(0x32, 1))
+        adc_pd_row.addWidget(btn_adc_pd)
+        adc_layout.addLayout(adc_pd_row)
+
+        # Sign-convention combo (0x33). 0 = offset-binary (default), 1 = two's-
+        # complement. _add_fpga_param_row would force a spinbox, so do it inline.
+        adc_fmt_row = QHBoxLayout()
+        adc_fmt_row.addWidget(QLabel("ADC Format:"))
+        self._adc_format_combo = QComboBox()
+        self._adc_format_combo.addItem("Offset-binary (SJ1 1-2)", 0)
+        self._adc_format_combo.addItem("Two's-complement (SJ1 2-3)", 1)
+        adc_fmt_row.addWidget(self._adc_format_combo, stretch=1)
+        btn_adc_fmt = QPushButton("Set")
+        btn_adc_fmt.clicked.connect(
+            lambda: self._send_fpga_cmd(0x33, self._adc_format_combo.currentData()))
+        adc_fmt_row.addWidget(btn_adc_fmt)
+        adc_layout.addLayout(adc_fmt_row)
+
+        right_layout.addWidget(grp_adc)
 
         # Custom Command
         grp_custom = QGroupBox("Custom Command")
@@ -853,23 +978,38 @@ class RadarDashboard(QMainWindow):
         row = QHBoxLayout()
 
         lbl = QLabel(label)
-        lbl.setMinimumWidth(140)
+        # PR-AB.b: setFixedWidth (not min) so labels line up across rows
+        # regardless of whether the row sits directly in the group's
+        # QVBoxLayout or inside an intermediate QWidget container (the AGC
+        # Enable row uses _agc_enable_container so it can be hidden in
+        # production — its inner layout reflows differently and the
+        # minimum-width hint was being ignored, leaving the spinbox start
+        # ~67 px to the left of its peers).
+        lbl.setFixedWidth(140)
         row.addWidget(lbl)
 
         max_val = (1 << bits) - 1
         spin = QSpinBox()
         spin.setRange(0, max_val)
         spin.setValue(default)
-        spin.setMinimumWidth(80)
+        # PR-AB.b: setFixedWidth (not min/max) — QHBoxLayout would otherwise
+        # squeeze the spinbox toward its minimum on rows where the hint is
+        # longer than its peers (the AGC Enable hint is ~3x longer than the
+        # others and was rendering at ~90 px while siblings hit ~160).
+        spin.setFixedWidth(120)
         row.addWidget(spin)
         self._param_spins[f"0x{opcode:02X}"] = spin
 
+        # PR-AB.b: hint is the only flex element in the row — explicit stretch=1
+        # so it absorbs leftover space instead of competing with the Set button.
+        # Without this, a long hint (e.g. AGC Enable's "0=manual, 1=auto …")
+        # would shrink the Set button below its 60 px cap on the same row.
         hint_lbl = QLabel(hint)
         hint_lbl.setStyleSheet(f"color: {DARK_INFO}; font-size: 10px;")
-        row.addWidget(hint_lbl)
+        row.addWidget(hint_lbl, 1)
 
         btn = QPushButton("Set")
-        btn.setMaximumWidth(60)
+        btn.setFixedWidth(60)
         # Capture opcode and spin by value
         btn.clicked.connect(lambda _, op=opcode, sp=spin, b=bits:
                             self._send_fpga_validated(op, sp.value(), b))
@@ -894,6 +1034,10 @@ class RadarDashboard(QMainWindow):
         ind_layout = QHBoxLayout(indicator)
         ind_layout.setContentsMargins(12, 8, 12, 8)
 
+        # PR-AB.b follow-up: strip labels share a uniform muted style; only
+        # the value text carries colour to convey state (mode green/info,
+        # sat-total green/amber/red below). Mixed label colours read as
+        # decorative noise rather than meaningful encoding.
         self._agc_mode_lbl = QLabel("AGC: --")
         self._agc_mode_lbl.setStyleSheet(
             f"color: {DARK_FG}; font-size: 16px; font-weight: bold;")
@@ -901,17 +1045,17 @@ class RadarDashboard(QMainWindow):
 
         self._agc_gain_lbl = QLabel("Gain: --")
         self._agc_gain_lbl.setStyleSheet(
-            f"color: {DARK_INFO}; font-size: 14px;")
+            f"color: {DARK_FG}; font-size: 14px;")
         ind_layout.addWidget(self._agc_gain_lbl)
 
         self._agc_peak_lbl = QLabel("Peak: --")
         self._agc_peak_lbl.setStyleSheet(
-            f"color: {DARK_INFO}; font-size: 14px;")
+            f"color: {DARK_FG}; font-size: 14px;")
         ind_layout.addWidget(self._agc_peak_lbl)
 
         self._agc_sat_total_lbl = QLabel("Total Saturations: 0")
         self._agc_sat_total_lbl.setStyleSheet(
-            f"color: {DARK_SUCCESS}; font-size: 14px; font-weight: bold;")
+            f"color: {DARK_FG}; font-size: 14px; font-weight: bold;")
         ind_layout.addWidget(self._agc_sat_total_lbl)
 
         ind_layout.addStretch()
@@ -1110,12 +1254,15 @@ class RadarDashboard(QMainWindow):
         row = 0
 
         note = QLabel(
-            "These settings control host-side DSP that runs AFTER the FPGA "
+            "<i>These settings control host-side DSP that runs AFTER the FPGA "
             "processing pipeline. FPGA-side MTI, CFAR, and DC notch are "
-            "controlled from the FPGA Control tab."
+            "controlled from the FPGA Control tab.</i>"
         )
         note.setWordWrap(True)
-        note.setStyleSheet(f"color: {DARK_WARNING}; padding: 6px;")
+        # PR-AB.b follow-up: was DARK_WARNING (orange) — but this is an
+        # explanation, not a caution. Match the italic/info style used by
+        # the Bench note below so equally-informational text reads uniformly.
+        note.setStyleSheet(f"color: {DARK_INFO}; font-size: 10px; padding: 6px;")
         p_layout.addWidget(note, row, 0, 1, 2)
         row += 1
 
@@ -1170,6 +1317,41 @@ class RadarDashboard(QMainWindow):
         p_layout.addWidget(apply_proc_btn, row, 0, 1, 2)
 
         layout.addWidget(proc_group)
+
+        # ---- Bench / Diagnostics ------------------------------------------
+        # PR-AB.b: tucked-away toggle that only matters when the MCU is built
+        # with -DMCU_AGC_FORCE_DISABLED (bench / debug build). Production
+        # operators should leave this OFF — the AGC runs always-on at the
+        # firmware level and exposing the Enable/Disable buttons would let
+        # someone send opcode 0x28 without changing observable behaviour,
+        # which would just create confusion.
+        bench_group = QGroupBox("Bench / Diagnostics")
+        bench_layout = QVBoxLayout(bench_group)
+
+        self._bench_mode_check = QCheckBox(
+            "BENCH-MODE: expose AGC Enable controls (debug-build firmware only)"
+        )
+        self._bench_mode_check.setChecked(self._bench_mode)
+        self._bench_mode_check.setToolTip(
+            "OFF (default): production firmware runs AGC every frame. "
+            "AGC Enable buttons are hidden so opcode 0x28 cannot be sent.\n"
+            "ON: bench / debug firmware (built with -DMCU_AGC_FORCE_DISABLED) "
+            "is assumed. AGC Enable buttons become visible — they only set "
+            "the FPGA-side display register, the MCU does not honour them."
+        )
+        self._bench_mode_check.toggled.connect(self._on_bench_mode_toggled)
+        bench_layout.addWidget(self._bench_mode_check)
+
+        bench_note = QLabel(
+            "<i>Future: this checkbox will go away once the MCU broadcasts "
+            "a one-shot USB-CDC boot announce identifying production vs "
+            "bench firmware build.</i>"
+        )
+        bench_note.setStyleSheet(f"color: {DARK_INFO}; font-size: 10px;")
+        bench_note.setWordWrap(True)
+        bench_layout.addWidget(bench_note)
+
+        layout.addWidget(bench_group)
 
         # ---- About group ---------------------------------------------------
         about_group = QGroupBox("About")
@@ -1572,11 +1754,21 @@ class RadarDashboard(QMainWindow):
         self._replay_frame_label.setText(f"{current} / {total}")
 
     def _dispatch_to_software_fpga(self, opcode: int, value: int):
-        """Route an FPGA opcode+value to the SoftwareFPGA setter."""
+        """Route an FPGA opcode+value to the SoftwareFPGA setter.
+
+        PR-R / M-6: opcodes split into three classes:
+          - APPLIED  — affect the host signal-processing chain in replay
+                       (CFAR, MTI, DC-notch, AGC mirror, gain, threshold).
+          - INERT    — RTL-only state with no effect on already-recorded
+                       playback (chirp timing, range mode, ADC controls,
+                       self-test, status). Logged at info so the operator
+                       sees the change was acknowledged but not applied.
+          - UNKNOWN  — unmapped opcode, debug-only.
+        """
         fpga = self._software_fpga
         if fpga is None:
             return
-        _opcode_dispatch = {
+        applied = {
             0x03: lambda v: fpga.set_detect_threshold(v),
             0x16: lambda v: fpga.set_gain_shift(v),
             0x21: lambda v: fpga.set_cfar_guard(v),
@@ -1591,11 +1783,29 @@ class RadarDashboard(QMainWindow):
             0x2A: lambda v: fpga.set_agc_params(attack=v),
             0x2B: lambda v: fpga.set_agc_params(decay=v),
             0x2C: lambda v: fpga.set_agc_params(holdoff=v),
+            0x2D: lambda v: fpga.set_cfar_alpha_soft(v),
+            # PR-U / M-8: track the operator's sub-frame mask so subsequent
+            # frames the host parses use the correct CRT confidence rules
+            # (replay frames carry the mask the FPGA echoed at capture time).
+            0x19: lambda v: fpga.set_subframe_enable(v),
         }
-        handler = _opcode_dispatch.get(opcode)
+        # Inert in replay: RTL-only chirp timing / range mode / self-test /
+        # status / ADC strap. The recorded I/Q already reflects whatever
+        # values were active at capture time; changing them now would
+        # require re-running the chirp generator.
+        inert = {
+            0x01, 0x02, 0x04,
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x17, 0x18,
+            0x20, 0x30, 0x31, 0x32, 0x33, 0xFF,
+        }
+        handler = applied.get(opcode)
         if handler is not None:
             handler(value)
             logger.info(f"SoftwareFPGA: 0x{opcode:02X} = {value}")
+        elif opcode in inert:
+            logger.info(
+                f"SoftwareFPGA: 0x{opcode:02X} = {value} acknowledged "
+                f"(no effect on replay — RTL-only state)")
         else:
             logger.debug(f"SoftwareFPGA: opcode 0x{opcode:02X} not handled (no-op)")
 
@@ -1662,7 +1872,7 @@ class RadarDashboard(QMainWindow):
 
     @pyqtSlot(object)
     def _on_frame_ready(self, frame: RadarFrame):
-        """Handle a complete 64x32 radar frame from production acquisition."""
+        """Handle a complete radar frame (NUM_RANGE_BINS x NUM_DOPPLER_BINS) from production acquisition."""  # noqa: E501
         self._current_frame = frame
         self._frame_count += 1
 
@@ -1737,12 +1947,11 @@ class RadarDashboard(QMainWindow):
         """Update FPGA status readback labels."""
         # Diagnostics tab
         lines = [
-            f"Mode: {st.radar_mode}  Stream: {st.stream_ctrl:03b}  "
-            f"Thresh: {st.cfar_threshold}",
+            f"Stream: {st.stream_ctrl:03b}  Thresh: {st.cfar_threshold}",
             f"Long Chirp: {st.long_chirp}  Listen: {st.long_listen}",
             f"Guard: {st.guard}  Short Chirp: {st.short_chirp}  "
             f"Listen: {st.short_listen}",
-            f"Chirps/Elev: {st.chirps_per_elev}  Range Mode: {st.range_mode}",
+            f"Chirps/Elev: {st.chirps_per_elev}",
         ]
         self._fpga_status_label.setText("\n".join(lines))
 
@@ -1766,13 +1975,10 @@ class RadarDashboard(QMainWindow):
             self._st_labels["t4"].setText(
                 f"T4 ADC:  {'PASS' if flags & 0x10 else 'FAIL'}")
 
-        # AGC status readback
+        # AGC status readback. The 'enable' line is owned by
+        # _refresh_agc_mode_labels so production stays honest with the badge.
         if hasattr(self, '_agc_labels'):
-            agc_str = "AUTO" if st.agc_enable else "MANUAL"
-            agc_color = DARK_SUCCESS if st.agc_enable else DARK_INFO
-            self._agc_labels["enable"].setStyleSheet(
-                f"color: {agc_color}; font-weight: bold;")
-            self._agc_labels["enable"].setText(f"AGC: {agc_str}")
+            self._refresh_agc_mode_labels(st)
             self._agc_labels["gain"].setText(
                 f"Gain: {st.agc_current_gain}")
             self._agc_labels["peak"].setText(
@@ -1801,12 +2007,9 @@ class RadarDashboard(QMainWindow):
         self._agc_peak_history.append(st.agc_peak_magnitude)
         self._agc_sat_history.append(st.agc_saturation_count)
 
-        # Update indicator labels (cheap Qt calls)
-        agc_str = "AUTO" if st.agc_enable else "MANUAL"
-        agc_color = DARK_SUCCESS if st.agc_enable else DARK_INFO
-        self._agc_mode_lbl.setStyleSheet(
-            f"color: {agc_color}; font-size: 16px; font-weight: bold;")
-        self._agc_mode_lbl.setText(f"AGC: {agc_str}")
+        # The mode label honours bench-mode in production — same shared helper
+        # the FPGA Control tab uses, so the two views can never disagree.
+        self._refresh_agc_mode_labels(st)
         self._agc_gain_lbl.setText(f"Gain: {st.agc_current_gain}")
         self._agc_peak_lbl.setText(f"Peak: {st.agc_peak_magnitude}")
 
@@ -1899,6 +2102,51 @@ class RadarDashboard(QMainWindow):
                                  f"Failed to apply DSP settings: {e}")
             logger.error(f"DSP config error: {e}")
 
+    def _on_bench_mode_toggled(self, checked: bool):
+        """Persist BENCH-MODE flag and refresh AGC widget visibility."""
+        self._bench_mode = bool(checked)
+        self._qsettings.setValue("bench_mode", self._bench_mode)
+        self._apply_bench_mode_visibility()
+        logger.info(f"BENCH-MODE {'ON' if self._bench_mode else 'OFF'}")
+
+    def _apply_bench_mode_visibility(self):
+        """Show or hide AGC Enable controls based on self._bench_mode and
+        re-sync the AGC mode labels so they don't contradict the badge."""
+        production = not self._bench_mode
+        self._agc_always_on_badge.setVisible(production)
+        self._agc_toggle_container.setVisible(self._bench_mode)
+        # Push current bench-mode state through the AGC mode labels — uses
+        # the last StatusResponse if any, otherwise the static defaults.
+        self._refresh_agc_mode_labels(self._last_status)
+
+    def _refresh_agc_mode_labels(self, st: StatusResponse | None):
+        """Update the AGC enable text on both the FPGA Control Status box
+        (self._agc_labels['enable']) and the AGC Monitor strip
+        (self._agc_mode_lbl). In production the firmware ignores the FPGA
+        register and runs AGC every frame, so both labels show 'ALWAYS-ON'
+        in green — keeps them honest with the production badge. In bench
+        the labels follow the StatusResponse register, falling back to '--'
+        before the first status arrives."""
+        if self._bench_mode:
+            if st is None:
+                text, color = "AGC: --", DARK_INFO
+            elif st.agc_enable:
+                text, color = "AGC: AUTO", DARK_SUCCESS
+            else:
+                text, color = "AGC: MANUAL", DARK_INFO
+        else:
+            text, color = "AGC: ALWAYS-ON", DARK_SUCCESS
+
+        if hasattr(self, "_agc_labels") and "enable" in self._agc_labels:
+            self._agc_labels["enable"].setStyleSheet(
+                f"color: {color}; font-weight: bold;")
+            self._agc_labels["enable"].setText(text)
+
+        if hasattr(self, "_agc_mode_lbl"):
+            self._agc_mode_lbl.setStyleSheet(
+                f"color: {color}; font-size: 16px; font-weight: bold;")
+            self._agc_mode_lbl.setText(text)
+
     # =====================================================================
     # Periodic GUI refresh (100 ms timer)
     # =====================================================================
@@ -1960,16 +2208,31 @@ class RadarDashboard(QMainWindow):
         for row, t in enumerate(targets):
             self._targets_table_main.setItem(
                 row, 0, QTableWidgetItem(f"{t.range:.0f}"))
-            self._targets_table_main.setItem(
-                row, 1, QTableWidgetItem(f"{t.velocity:.0f}"))
+
+            # PR-Q.7: velocity cell carries an alias-set tooltip so the operator
+            # can hover to see all CRT candidate folds; useful when confidence
+            # is LIKELY/AMBIGUOUS and the displayed velocity is just the best
+            # of several plausible v_true values.
+            vel_item = QTableWidgetItem(f"{t.velocity:.0f}")
+            if t.alias_set:
+                fold_strs = ", ".join(f"{v:+.1f}" for v in t.alias_set)
+                vel_item.setToolTip(f"CRT alias folds (m/s): {fold_strs}")
+            self._targets_table_main.setItem(row, 1, vel_item)
+
+            # PR-Q.7: confidence column. CONFIRMED = green, LIKELY = amber,
+            # AMBIGUOUS = red with leading "?", UNKNOWN = gray (legacy single-PRI).
+            conf_text, conf_color = _confidence_display(t.velocity_confidence)
+            conf_item = QTableWidgetItem(conf_text)
+            conf_item.setForeground(conf_color)
+            self._targets_table_main.setItem(row, 2, conf_item)
 
             mag_val = 10 ** (t.snr / 10) if t.snr > 0 else 0
             self._targets_table_main.setItem(
-                row, 2, QTableWidgetItem(f"{mag_val:.0f}"))
+                row, 3, QTableWidgetItem(f"{mag_val:.0f}"))
             self._targets_table_main.setItem(
-                row, 3, QTableWidgetItem(f"{t.snr:.1f}"))
+                row, 4, QTableWidgetItem(f"{t.snr:.1f}"))
             self._targets_table_main.setItem(
-                row, 4, QTableWidgetItem(str(t.track_id)))
+                row, 5, QTableWidgetItem(str(t.track_id)))
 
     def _update_diagnostics(self):
         # Connection indicators

@@ -3,16 +3,23 @@
 /**
  * tb_doppler_realdata.v
  *
- * Co-simulation testbench: feeds real ADI CN0566 radar data (post-range-FFT)
- * through the Doppler processor RTL and compares output bit-for-bit against
- * the Python golden reference (golden_reference.py).
+ * Co-simulation testbench: feeds synthetic post-range-FFT data (48 chirps x
+ * 64 range bins) into the Doppler processor RTL and compares output
+ * bit-for-bit against the Python golden reference produced by
+ * tb/cosim/real_data/gen_realdata_hex.py.
+ *
+ * Stimulus + golden are regenerated from `radar_scene.py` + `fpga_model.py`
+ * at production dimensions (3 sub-frames, 48-chirp frame, 48-bin Doppler,
+ * 512 post-decim range bins to match RP_NUM_RANGE_BINS = RP_FFT_SIZE/RP_DECIMATION_FACTOR
+ * = 2048/4 in radar_params.vh). The legacy ADI CN0566 .npy capture flow has
+ * been retired — see the generator script header for scene parameters.
  *
  * Stimulus:  cosim/real_data/hex/doppler_input_realdata.hex
- *            (2048 x 32-bit packed {Q[31:16], I[15:0]}, chirp-major order)
+ *            (24576 x 32-bit packed {Q[31:16], I[15:0]}, chirp-major order)
  * Expected:  cosim/real_data/hex/doppler_ref_i.hex, doppler_ref_q.hex
- *            (2048 x 16-bit signed, range-major order: rbin0 x 32 doppler, ...)
+ *            (24576 x 16-bit signed, range-major: rbin0 x 48 doppler, ...)
  *
- * Pass criteria: ALL 2048 output bins match golden reference exactly.
+ * Pass criteria: ALL 24576 output bins match golden reference exactly.
  *
  * Compile:
  *   iverilog -Wall -DSIMULATION -g2012 \
@@ -23,18 +30,20 @@
  *   vvp tb/tb_doppler_realdata.vvp
  */
 
+`include "radar_params.vh"
+
 module tb_doppler_realdata;
 
 // ============================================================================
 // PARAMETERS
 // ============================================================================
 localparam CLK_PERIOD    = 10.0;           // 100 MHz
-localparam DOPPLER_FFT   = 32;             // Total packed Doppler bins (2 sub-frames x 16-pt FFT)
-localparam RANGE_BINS    = 64;
-localparam CHIRPS        = 32;
-localparam TOTAL_INPUTS  = CHIRPS * RANGE_BINS;  // 2048
-localparam TOTAL_OUTPUTS = RANGE_BINS * DOPPLER_FFT;  // 2048
-localparam MAX_CYCLES    = 500_000;        // Timeout: 5 ms at 100 MHz
+localparam DOPPLER_FFT   = 48;             // Total packed Doppler bins (3 sub-frames x 16-pt FFT)
+localparam RANGE_BINS    = 512;            // RP_NUM_RANGE_BINS (post-decim, RP_FFT_SIZE / RP_DECIMATION_FACTOR)
+localparam CHIRPS        = 48;
+localparam TOTAL_INPUTS  = CHIRPS * RANGE_BINS;       // 24576
+localparam TOTAL_OUTPUTS = RANGE_BINS * DOPPLER_FFT;  // 24576
+localparam MAX_CYCLES    = 5_000_000;      // Timeout: 50 ms at 100 MHz
 
 // Error tolerance: 0 means exact match required.
 localparam integer MAX_ERROR = 0;
@@ -56,16 +65,22 @@ reg         data_valid;
 reg         new_chirp_frame;
 wire [31:0] doppler_output;
 wire        doppler_valid;
-wire [4:0]  doppler_bin;
-wire [5:0]  range_bin;
+wire [`RP_DOPPLER_BIN_WIDTH-1:0] doppler_bin;
+wire [`RP_RANGE_BIN_WIDTH_MAX-1:0] range_bin;
 wire        processing_active;
 wire        frame_complete;
 wire [3:0]  dut_status;
 
 // ============================================================================
-// DUT INSTANTIATION
+// DUT INSTANTIATION — production dimensions (NUM_SUBFRAMES=3, 48-chirp frame,
+// 64 post-decim range bins). Stimulus and golden are regenerated synthetically
+// by tb/cosim/real_data/gen_realdata_hex.py from radar_scene + fpga_model.
 // ============================================================================
-doppler_processor_optimized dut (
+doppler_processor_optimized #(
+    .CHIRPS_PER_FRAME(48),
+    .CHIRPS_PER_SUBFRAME(16),
+    .RANGE_BINS(512)
+) dut (
     .clk(clk),
     .reset_n(reset_n),
     .range_data(range_data),
@@ -109,8 +124,8 @@ end
 // ============================================================================
 reg signed [15:0] cap_out_i [0:TOTAL_OUTPUTS-1];
 reg signed [15:0] cap_out_q [0:TOTAL_OUTPUTS-1];
-reg [5:0]  cap_rbin  [0:TOTAL_OUTPUTS-1];
-reg [4:0]  cap_dbin  [0:TOTAL_OUTPUTS-1];
+reg [`RP_RANGE_BIN_WIDTH_MAX-1:0] cap_rbin  [0:TOTAL_OUTPUTS-1];
+reg [`RP_DOPPLER_BIN_WIDTH-1:0]   cap_dbin  [0:TOTAL_OUTPUTS-1];
 integer out_count;
 
 // ============================================================================
@@ -160,15 +175,17 @@ initial begin
 
     $display("============================================================");
     $display("  Doppler Processor Real-Data Co-Simulation");
-    $display("  ADI CN0566 Phaser 10.525 GHz X-band FMCW");
-    $display("  Input: 32 chirps x 64 range bins (post-range-FFT)");
-    $display("  Expected: 64 range bins x 32 Doppler bins");
+    $display("  Synthetic scene -> doppler_processor (3-subframe, 48-bin)");
+    $display("  Input:    %0d chirps x %0d range bins = %0d samples",
+             CHIRPS, RANGE_BINS, TOTAL_INPUTS);
+    $display("  Expected: %0d range bins x %0d Doppler bins = %0d outputs",
+             RANGE_BINS, DOPPLER_FFT, TOTAL_OUTPUTS);
     $display("============================================================");
 
     // ---- Debug: check hex file loaded ----
-    $display("  input_mem[0]    = %08h", input_mem[0]);
-    $display("  input_mem[1]    = %08h", input_mem[1]);
-    $display("  input_mem[2047] = %08h", input_mem[2047]);
+    $display("  input_mem[0]               = %08h", input_mem[0]);
+    $display("  input_mem[1]               = %08h", input_mem[1]);
+    $display("  input_mem[%0d] = %08h", TOTAL_INPUTS - 1, input_mem[TOTAL_INPUTS - 1]);
     $display("  ref_i[0] = %04h, ref_q[0] = %04h", ref_i[0], ref_q[0]);
 
     // ---- Check 1: DUT starts in IDLE ----
@@ -228,7 +245,7 @@ initial begin
 
     // ---- Check 3: Correct output count ----
     check(out_count == TOTAL_OUTPUTS,
-          "Output sample count == 2048");
+          "Output sample count == 24576");
 
     // ---- Check 4: Did not timeout ----
     check(cycle_count < MAX_CYCLES,
@@ -246,9 +263,9 @@ initial begin
     end
     if (out_count == TOTAL_OUTPUTS) begin
         check(cap_rbin[TOTAL_OUTPUTS-1] == RANGE_BINS - 1,
-              "Last output: range_bin=63");
+              "Last output: range_bin=511");
         check(cap_dbin[TOTAL_OUTPUTS-1] == DOPPLER_FFT - 1,
-              "Last output: doppler_bin=31");
+              "Last output: doppler_bin=47");
     end
 
     // ==================================================================

@@ -3,15 +3,19 @@
 // ============================================================================
 // tb_ad9484_xsim.v — XSim testbench for ad9484_interface_400m.v
 //
-// Tests the REAL module with Xilinx UNISIM primitives (IBUFDS, BUFG, IDDR).
-// Must be compiled with xvlog/xelab/xsim (not iverilog).
+// Tests the REAL module with Xilinx UNISIM primitives (IBUFDS, BUFIO,
+// BUFG, MMCME2_ADV). Must be compiled with xvlog/xelab/xsim (not iverilog).
 //
 // Key things tested:
 //   1. Differential LVDS data capture (IBUFDS)
-//   2. DDR data capture (IDDR, SAME_EDGE_PIPELINED mode)
+//   2. Falling-DCO-edge IOB-packed IFF capture (post-AUDIT-C4 SDR shape;
+//      no IDDR, no rise/fall demux)
 //   3. Reset synchronizer (P1-7 fix: async assert, sync de-assert)
 //   4. Data integrity through full pipeline
-//   5. Phase interleaving (rising/falling edge multiplexing)
+//   5. AUDIT-C4: SDR-correctness — every DCO period produces exactly one
+//      output sample (no duplications, no drops). Catches any future
+//      regression that reintroduces a DDR-style Q1/Q2 demux on this
+//      SDR-only chip.
 // ============================================================================
 
 module tb_ad9484_xsim;
@@ -35,6 +39,17 @@ module tb_ad9484_xsim;
     wire [7:0] adc_data_400m;
     wire       adc_data_valid_400m;
     wire       adc_dco_bufg;
+    // Audit F-7.4: mmcm_locked exposed by ad9484_interface_400m so the TB
+    // can wait deterministically for the MMCM SIM model to lock (~4096
+    // DCO cycles) instead of guessing at a fixed 5-cycle delay.
+    wire       mmcm_locked;
+
+    // Audit F-7.4: AD9484 OR (overrange) pair — TB doesn't drive overrange,
+    // so tie complementary pair to a quiescent low/high so IBUFDS sees
+    // valid differential input.
+    reg        adc_or_p = 1'b0;
+    wire       adc_or_n = ~adc_or_p;
+    wire       adc_overrange_400m;
 
     // Differential complements
     assign adc_d_n   = ~adc_d_p;
@@ -56,12 +71,28 @@ module tb_ad9484_xsim;
         .adc_d_n           (adc_d_n),
         .adc_dco_p         (adc_dco_p),
         .adc_dco_n         (adc_dco_n),
+        .adc_or_p          (adc_or_p),
+        .adc_or_n          (adc_or_n),
         .sys_clk           (sys_clk),
         .reset_n           (reset_n),
         .adc_data_400m     (adc_data_400m),
         .adc_data_valid_400m(adc_data_valid_400m),
-        .adc_dco_bufg      (adc_dco_bufg)
+        .adc_dco_bufg      (adc_dco_bufg),
+        .adc_overrange_400m(adc_overrange_400m),
+        .mmcm_locked       (mmcm_locked)
     );
+
+    // ── F-7.4: gate post-reset waiting on the MMCM lock indicator ──
+    // The MMCM SIMULATION model takes 4096 DCO cycles (~10 µs at 400 MHz)
+    // to assert mmcm_locked. The interface's reset synchronizer then
+    // requires 2 more cycles for the 2-FF lock sync, plus 2 cycles for the
+    // 2-FF reset sync. Allow a couple more for the data pipeline to fill.
+    task wait_for_adc_ready;
+        begin
+            wait (mmcm_locked === 1'b1);
+            repeat (6) @(posedge adc_dco_p);
+        end
+    endtask
 
     // ── Check task ─────────────────────────────────────────────
     task check;
@@ -82,7 +113,7 @@ module tb_ad9484_xsim;
     // ── Stimulus ───────────────────────────────────────────────
     initial begin
         $display("\n=== AD9484 Interface XSim Testbench ===");
-        $display("  Testing REAL Xilinx primitives (IBUFDS, BUFG, IDDR)");
+        $display("  Testing REAL Xilinx primitives (IBUFDS, BUFIO, BUFG, MMCME2)");
         $display("  Testing reset synchronizer (P1-7 fix)\n");
 
         // Init
@@ -103,11 +134,40 @@ module tb_ad9484_xsim;
         check(adc_data_400m === 8'h00, "data = 0 during reset");
 
         // ════════════════════════════════════════════════════════
-        // TEST GROUP 2: BUFG clock output
+        // TEST GROUP 3: Reset de-assertion synchronization (P1-7)
         // ════════════════════════════════════════════════════════
-        $display("\n--- Test Group 2: Clock Buffering ---");
-        // adc_dco_bufg should follow adc_dco_p (through BUFG)
-        // Can't check exact timing but can verify it toggles
+        // F-7.4 note: TEST GROUP 2 ("BUFG clock output") is moved below the
+        // first wait_for_adc_ready — adc_dco_bufg now sources the MMCM
+        // CLKOUT, which is gated until the MMCM SIM model locks (~4096 DCO
+        // cycles after reset_n deassert). Sampling it before then sees a
+        // stuck output, not a real BUFG defect.
+        $display("\n--- Test Group 3: Reset Synchronizer (P1-7) ---");
+
+        // De-assert reset BETWEEN dco edges (worst case for metastability)
+        // The synchronizer should delay de-assertion by 2 dco cycles
+        @(negedge adc_dco_p);
+        #(DCO_PERIOD * 0.3);  // mid-cycle
+        reset_n = 1;
+
+        // F-7.4: valid stays 0 while the MMCM is locking. Verifying it
+        // immediately after deassert covers the 2-FF reset-sync window
+        // and is also vacuously true throughout the MMCM lock phase.
+        @(posedge adc_dco_p); #0.1;
+        check(adc_data_valid_400m === 1'b0,
+              "valid stays 0 for 1 cycle after reset de-assert (sync stage 1)");
+
+        // Wait for the MMCM SIM model to lock and the 2-FF reset-sync
+        // pipeline to drain, then confirm the data pipeline starts producing.
+        wait_for_adc_ready();
+        check(adc_data_valid_400m === 1'b1,
+              "valid asserts after MMCM lock + reset sync pipeline completes");
+
+        // ════════════════════════════════════════════════════════
+        // TEST GROUP 2: BUFG clock output (post-MMCM-lock)
+        // ════════════════════════════════════════════════════════
+        $display("\n--- Test Group 2: Clock Buffering (post-lock) ---");
+        // adc_dco_bufg sources the MMCM CLKOUT through BUFG. Verify it
+        // toggles now that the MMCM has locked.
         begin : bufg_test
             reg saw_high, saw_low;
             saw_high = 0;
@@ -121,105 +181,15 @@ module tb_ad9484_xsim;
         end
 
         // ════════════════════════════════════════════════════════
-        // TEST GROUP 3: Reset de-assertion synchronization (P1-7)
+        // TEST GROUP 4 — RETIRED (F-7.3, PR-X.2)
         // ════════════════════════════════════════════════════════
-        $display("\n--- Test Group 3: Reset Synchronizer (P1-7) ---");
-
-        // De-assert reset BETWEEN dco edges (worst case for metastability)
-        // The synchronizer should delay de-assertion by 2 dco cycles
-        @(negedge adc_dco_p);
-        #(DCO_PERIOD * 0.3);  // mid-cycle
-        reset_n = 1;
-
-        // valid should NOT assert immediately (needs 2 sync stages)
-        @(posedge adc_dco_p); #0.1;
-        // After 1 dco cycle: reset_sync_400m[0] = 1, [1] still = 0
-        // So reset_n_400m should still be 0
-        check(adc_data_valid_400m === 1'b0,
-              "valid stays 0 for 1 cycle after reset de-assert (sync stage 1)");
-
-        @(posedge adc_dco_p); #0.1;
-        // After 2 dco cycles: reset_sync_400m = 2'b11, reset_n_400m = 1
-        // But the data pipeline has its own 1-cycle delay
-        // So valid might assert this cycle or next
-
-        // Wait one more cycle for pipeline
-        @(posedge adc_dco_p); #0.1;
-
-        // By now (3 dco cycles after reset de-assert), valid should be 1
-        // Allow one more for IDDR pipeline
-        begin : wait_valid
-            reg saw_valid;
-            saw_valid = 0;
-            for (i = 0; i < 5; i = i + 1) begin
-                @(posedge adc_dco_p); #0.1;
-                if (adc_data_valid_400m) begin
-                    saw_valid = 1;
-                    $display("  valid asserted %0d dco cycles after reset de-assert", i + 4);
-                    disable wait_valid;
-                end
-            end
-            if (!saw_valid) begin
-                $display("  [WARN] valid did not assert within 8 dco cycles");
-            end
-        end
-        check(adc_data_valid_400m === 1'b1,
-              "valid asserts after reset sync pipeline completes");
-
-        // ════════════════════════════════════════════════════════
-        // TEST GROUP 4: Data capture via IDDR
-        // ════════════════════════════════════════════════════════
-        $display("\n--- Test Group 4: IDDR Data Capture ---");
-
-        // Reset and restart
-        reset_n = 0;
-        adc_d_p = 8'h00;
-        #100;
-        reset_n = 1;
-        // Wait for reset sync pipeline
-        repeat (5) @(posedge adc_dco_p);
-
-        // Feed a known pattern on rising edges
-        // IDDR in SAME_EDGE_PIPELINED mode captures:
-        //   Q1 = data at rising edge (1 cycle pipelined)
-        //   Q2 = data at falling edge (pipelined to align with Q1)
-        // The module alternates output between Q1 and Q2 via dco_phase
-
-        // Drive known data: alternate 0xAA on rise, 0x55 on fall
-        begin : iddr_test
-            reg [7:0] captured [0:31];
-            integer cap_count;
-            integer saw_aa, saw_55;
-
-            cap_count = 0;
-            saw_aa = 0;
-            saw_55 = 0;
-
-            for (i = 0; i < 20; i = i + 1) begin
-                // Set data before rising edge
-                adc_d_p = 8'hAA;
-                @(posedge adc_dco_p);
-                // Set data before falling edge
-                #0.1;
-                adc_d_p = 8'h55;
-                @(negedge adc_dco_p);
-                #0.1;
-
-                // Capture output
-                if (adc_data_valid_400m && cap_count < 32) begin
-                    captured[cap_count] = adc_data_400m;
-                    if (adc_data_400m == 8'hAA) saw_aa = saw_aa + 1;
-                    if (adc_data_400m == 8'h55) saw_55 = saw_55+ 1;
-                    cap_count = cap_count + 1;
-                end
-            end
-
-            $display("  Captured %0d samples, saw 0xAA: %0d times, 0x55: %0d times",
-                     cap_count, saw_aa, saw_55);
-            check(cap_count > 0, "IDDR produces output samples");
-            // With DDR capture, we should see both rise and fall data
-            check(saw_aa > 0 || saw_55 > 0, "IDDR captures at least one known value");
-        end
+        // Was a "data capture via IDDR" test that drove 0xAA on rising
+        // DCO and 0x55 on falling DCO. After AUDIT-C4 the IFF only
+        // captures the falling edge (SDR), so all outputs were 0x55 —
+        // and the assertion `saw_aa > 0 || saw_55 > 0` was trivially
+        // true. Group 5 (sequential integrity) and Group 8 (SDR ramp,
+        // AUDIT-C4) are strictly stronger and remain the load-bearing
+        // checks. Group numbering preserved for git-blame continuity.
 
         // ════════════════════════════════════════════════════════
         // TEST GROUP 5: Sequential data integrity
@@ -229,7 +199,7 @@ module tb_ad9484_xsim;
         reset_n = 0;
         #100;
         reset_n = 1;
-        repeat (5) @(posedge adc_dco_p);
+        wait_for_adc_ready();   // F-7.4: wait for MMCM lock + sync drain
 
         // Feed incrementing pattern: 0, 1, 2, ... on each half-cycle
         begin : seq_test
@@ -277,21 +247,112 @@ module tb_ad9484_xsim;
         // De-assert and verify sync pipeline
         #30;
         reset_n = 1;
-        // Should NOT be valid yet (2-stage sync)
+        // Should NOT be valid yet (2-stage sync + MMCM lock countdown)
         @(posedge adc_dco_p); #0.1;
         check(adc_data_valid_400m === 1'b0,
               "valid stays 0 during reset sync de-assertion");
 
-        // Wait for full pipeline
-        repeat (5) @(posedge adc_dco_p); #0.1;
+        // F-7.4: wait for MMCM lock + sync drain, then confirm reassert.
+        wait_for_adc_ready();
         check(adc_data_valid_400m === 1'b1,
-              "valid reasserts after sync pipeline completes");
+              "valid reasserts after MMCM lock + sync pipeline completes");
 
         // ════════════════════════════════════════════════════════
         // TEST GROUP 7: ADC power-down output
         // ════════════════════════════════════════════════════════
         // adc_pwdn is not part of this module (it's in radar_system_top)
         // Just verify the module port list is complete
+
+        // ════════════════════════════════════════════════════════
+        // TEST GROUP 8: AUDIT-C4 — SDR-correctness counter ramp
+        // ════════════════════════════════════════════════════════
+        // The AD9484 is SDR LVDS: one new sample per rising DCO edge,
+        // held stable across the full DCO period. We model that by
+        // launching a new counter value just after each rising DCO
+        // edge (~tPD = 0.85 ns) and holding it stable. The interface
+        // captures the IOB-packed IFF on the falling DCO edge (mid
+        // stable window) and re-registers into BUFG → output.
+        //
+        // Correctness invariant: once the pipeline fills, the output
+        // stream must increment by exactly 1 per BUFG cycle — no
+        // duplications, no skips. A DDR-style Q1/Q2 demux (the previous
+        // bug) would emit each sample twice and drop alternating ones,
+        // which this test catches.
+        $display("\n--- Test Group 8: SDR Counter Ramp (AUDIT-C4) ---");
+
+        reset_n = 0;
+        adc_d_p = 8'h00;
+        #100;
+        reset_n = 1;
+        wait_for_adc_ready();   // F-7.4: wait for MMCM lock + sync drain
+
+        begin : sdr_ramp
+            reg [7:0] ramp_value;
+            reg [7:0] last_out;
+            reg       have_last;
+            integer   captured;
+            integer   diff_one_count;
+            integer   diff_zero_count;
+            integer   diff_other_count;
+
+            ramp_value       = 8'h10;          // start away from 0
+            have_last        = 0;
+            last_out         = 8'h00;
+            captured         = 0;
+            diff_one_count   = 0;
+            diff_zero_count  = 0;
+            diff_other_count = 0;
+
+            // Drive 64 samples in SDR style: launch new value just after
+            // each rising DCO edge, hold stable. Wrap-around in 8-bit is
+            // fine (consecutive +1 across 0xFF→0x00 still passes the
+            // diff-of-1 check).
+            for (i = 0; i < 64; i = i + 1) begin
+                @(posedge adc_dco_p);
+                #0.5;                          // ≈ AD9484 tPD launch delay
+                adc_d_p = ramp_value;
+                ramp_value = ramp_value + 8'd1;
+
+                // Sample the output near the next rising edge, after
+                // the BUFG-domain pipeline has settled.
+                if (adc_data_valid_400m) begin
+                    if (have_last) begin
+                        case (adc_data_400m - last_out)
+                            8'd1:    diff_one_count   = diff_one_count   + 1;
+                            8'd0:    diff_zero_count  = diff_zero_count  + 1;
+                            default: diff_other_count = diff_other_count + 1;
+                        endcase
+                    end
+                    last_out  = adc_data_400m;
+                    have_last = 1;
+                    captured  = captured + 1;
+                end
+            end
+
+            $display("  SDR ramp: captured=%0d  diff=+1: %0d  diff=0 (dup): %0d  other: %0d",
+                     captured, diff_one_count, diff_zero_count, diff_other_count);
+
+            // Need a meaningful number of samples to draw conclusions.
+            check(captured >= 32, "SDR ramp captured >= 32 output samples");
+
+            // Most consecutive output deltas must be +1. Allow a small
+            // slack window for pipeline-startup transients.
+            check(diff_one_count >= (captured - 6),
+                  "SDR ramp: consecutive output samples increment by +1");
+
+            // Zero deltas would indicate the broken DDR-style Q1/Q2
+            // duplication. With Q2-only routing this should be 0 (allow
+            // 1 for the very first comparison if pipeline-startup races).
+            check(diff_zero_count <= 1,
+                  "SDR ramp: no sample duplication (would indicate DDR demux bug)");
+
+            // No skips either — the broken demux dropped odd-indexed
+            // samples (delta == 2). Allow up to 1 startup transient where
+            // the first valid sample arrives before the ramp's stable
+            // launch window aligns; Test 15 already grants the same slack.
+            check(diff_other_count <= 1,
+                  "SDR ramp: no sample skips or unexpected jumps");
+        end
 
         // ════════════════════════════════════════════════════════
         // Summary

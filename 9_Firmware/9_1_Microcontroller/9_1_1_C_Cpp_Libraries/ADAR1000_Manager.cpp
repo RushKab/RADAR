@@ -96,237 +96,6 @@ ADAR1000Manager::~ADAR1000Manager() {
     // Automatic cleanup by unique_ptr
 }
 
-// System Management
-bool ADAR1000Manager::powerUpSystem() {
-    DIAG_SECTION("BF POWER-UP SEQUENCE");
-    uint32_t t0 = HAL_GetTick();
-    const uint8_t msg[] = "Starting System Power-Up Sequence...\r\n";
-    HAL_UART_Transmit(&huart3, msg, sizeof(msg) - 1, 1000);
-
-    // Power-up sequence steps...
-    DIAG("BF", "Enabling VDD_SW (3.3V)");
-    HAL_GPIO_WritePin(EN_P_3V3_VDD_SW_GPIO_Port, EN_P_3V3_VDD_SW_Pin, GPIO_PIN_SET);
-    HAL_Delay(2);
-
-    DIAG("BF", "Enabling VSS_SW (3.3V)");
-    HAL_GPIO_WritePin(EN_P_3V3_SW_GPIO_Port, EN_P_3V3_SW_Pin, GPIO_PIN_SET);
-    HAL_Delay(2);
-
-    // Initialize devices
-    DIAG("BF", "Calling initializeAllDevices()");
-    if (!initializeAllDevices()) {
-        DIAG_ERR("BF", "initializeAllDevices() FAILED");
-        const uint8_t err[] = "ERROR: ADAR1000 initialization failed!\r\n";
-        HAL_UART_Transmit(&huart3, err, sizeof(err) - 1, 1000);
-        return false;
-    }
-    DIAG("BF", "initializeAllDevices() OK");
-
-    // Start in RX mode
-    DIAG("BF", "Setting initial mode to RX");
-    switchToRXMode();
-
-    DIAG_ELAPSED("BF", "powerUpSystem() total", t0);
-    const uint8_t success[] = "System Power-Up Sequence Completed Successfully.\r\n";
-    HAL_UART_Transmit(&huart3, success, sizeof(success) - 1, 1000);
-    return true;
-}
-
-bool ADAR1000Manager::powerDownSystem() {
-    DIAG_SECTION("BF POWER-DOWN SEQUENCE");
-    DIAG("BF", "Switching to RX mode before power-down");
-    switchToRXMode();
-    HAL_Delay(10);
-
-    DIAG("BF", "Disabling PA supplies");
-    disablePASupplies();
-    DIAG("BF", "Disabling LNA supplies");
-    disableLNASupplies();
-    DIAG("BF", "Disabling VSS_SW rail");
-    HAL_GPIO_WritePin(EN_P_3V3_SW_GPIO_Port, EN_P_3V3_SW_Pin, GPIO_PIN_RESET);
-    DIAG("BF", "Disabling VDD_SW rail");
-    HAL_GPIO_WritePin(EN_P_3V3_VDD_SW_GPIO_Port, EN_P_3V3_VDD_SW_Pin, GPIO_PIN_RESET);
-
-    DIAG("BF", "powerDownSystem() complete");
-    return true;
-}
-
-// Mode Switching
-void ADAR1000Manager::switchToTXMode() {
-    DIAG_SECTION("BF SWITCH TO TX MODE");
-    DIAG("BF", "Step 1: LNA bias OFF");
-    setLNABias(false);
-    delayUs(10);
-    DIAG("BF", "Step 2: Enable PA supplies");
-    enablePASupplies();
-    delayUs(100);
-    DIAG("BF", "Step 3: PA bias ON");
-    setPABias(true);
-    delayUs(50);
-    DIAG("BF", "Step 4: ADTR1107 -> TX");
-    setADTR1107Control(true);
-
-    for (uint8_t dev = 0; dev < devices_.size(); ++dev) {
-        adarWrite(dev, REG_RX_ENABLES, 0x00, BROADCAST_OFF);
-        adarWrite(dev, REG_TX_ENABLES, 0x0F, BROADCAST_OFF);
-        adarSetTxBias(dev, BROADCAST_OFF);
-        devices_[dev]->current_mode = BeamDirection::TX;
-        DIAG("BF", "  dev[%u] TX enables=0x0F, TX bias set", dev);
-    }
-    current_mode_ = BeamDirection::TX;
-    DIAG("BF", "switchToTXMode() complete");
-}
-
-void ADAR1000Manager::switchToRXMode() {
-    DIAG_SECTION("BF SWITCH TO RX MODE");
-    DIAG("BF", "Step 1: PA bias OFF");
-    setPABias(false);
-    delayUs(50);
-    DIAG("BF", "Step 2: Disable PA supplies");
-    disablePASupplies();
-    delayUs(10);
-    DIAG("BF", "Step 3: ADTR1107 -> RX");
-    setADTR1107Control(false);
-    DIAG("BF", "Step 4: Enable LNA supplies");
-    enableLNASupplies();
-    delayUs(50);
-    DIAG("BF", "Step 5: LNA bias ON");
-    setLNABias(true);
-    delayUs(50);
-
-    for (uint8_t dev = 0; dev < devices_.size(); ++dev) {
-        adarWrite(dev, REG_TX_ENABLES, 0x00, BROADCAST_OFF);
-        adarWrite(dev, REG_RX_ENABLES, 0x0F, BROADCAST_OFF);
-        devices_[dev]->current_mode = BeamDirection::RX;
-        DIAG("BF", "  dev[%u] RX enables=0x0F", dev);
-    }
-    current_mode_ = BeamDirection::RX;
-    DIAG("BF", "switchToRXMode() complete");
-}
-
-void ADAR1000Manager::fastTXMode() {
-    DIAG("BF", "fastTXMode(): ADTR1107 -> TX (no bias sequencing)");
-    setADTR1107Control(true);
-    for (uint8_t dev = 0; dev < devices_.size(); ++dev) {
-        adarWrite(dev, REG_RX_ENABLES, 0x00, BROADCAST_OFF);
-        adarWrite(dev, REG_TX_ENABLES, 0x0F, BROADCAST_OFF);
-        devices_[dev]->current_mode = BeamDirection::TX;
-    }
-    current_mode_ = BeamDirection::TX;
-}
-
-void ADAR1000Manager::fastRXMode() {
-    DIAG("BF", "fastRXMode(): ADTR1107 -> RX (no bias sequencing)");
-    setADTR1107Control(false);
-    for (uint8_t dev = 0; dev < devices_.size(); ++dev) {
-        adarWrite(dev, REG_TX_ENABLES, 0x00, BROADCAST_OFF);
-        adarWrite(dev, REG_RX_ENABLES, 0x0F, BROADCAST_OFF);
-        devices_[dev]->current_mode = BeamDirection::RX;
-    }
-    current_mode_ = BeamDirection::RX;
-}
-
-void ADAR1000Manager::pulseTXMode() {
-    DIAG("BF", "pulseTXMode(): TR switch only");
-    setADTR1107Control(true);
-    last_switch_time_us_ = HAL_GetTick() * 1000;
-}
-
-void ADAR1000Manager::pulseRXMode() {
-    DIAG("BF", "pulseRXMode(): TR switch only");
-    setADTR1107Control(false);
-    last_switch_time_us_ = HAL_GetTick() * 1000;
-}
-
-// Beam Steering
-bool ADAR1000Manager::setBeamAngle(float angle_degrees, BeamDirection direction) {
-    DIAG("BF", "setBeamAngle(%.1f deg, %s)", (double)angle_degrees,
-         direction == BeamDirection::TX ? "TX" : "RX");
-    uint8_t phase_settings[4];
-    calculatePhaseSettings(angle_degrees, phase_settings);
-    DIAG("BF", "  phase[0..3] = %u, %u, %u, %u",
-         phase_settings[0], phase_settings[1], phase_settings[2], phase_settings[3]);
-
-    if (direction == BeamDirection::TX) {
-        setAllDevicesTXMode();
-    } else {
-        setAllDevicesRXMode();
-    }
-
-    for (uint8_t dev = 0; dev < devices_.size(); ++dev) {
-        for (uint8_t ch = 0; ch < 4; ++ch) {
-            if (direction == BeamDirection::TX) {
-                adarSetTxPhase(dev, ch + 1, phase_settings[ch], BROADCAST_OFF);
-                adarSetTxVgaGain(dev, ch + 1, kDefaultTxVgaGain, BROADCAST_OFF);
-            } else {
-                adarSetRxPhase(dev, ch + 1, phase_settings[ch], BROADCAST_OFF);
-                adarSetRxVgaGain(dev, ch + 1, kDefaultRxVgaGain, BROADCAST_OFF);
-            }
-        }
-    }
-    return true;
-}
-
-bool ADAR1000Manager::setCustomBeamPattern(const uint8_t phase_settings[4], const uint8_t gain_settings[4], BeamDirection direction) {
-    for (uint8_t dev = 0; dev < devices_.size(); ++dev) {
-        for (uint8_t ch = 0; ch < 4; ++ch) {
-            if (direction == BeamDirection::TX) {
-                adarSetTxPhase(dev, ch + 1, phase_settings[ch], BROADCAST_OFF);
-                adarSetTxVgaGain(dev, ch + 1, gain_settings[ch], BROADCAST_OFF);
-            } else {
-                adarSetRxPhase(dev, ch + 1, phase_settings[ch], BROADCAST_OFF);
-                adarSetRxVgaGain(dev, ch + 1, gain_settings[ch], BROADCAST_OFF);
-            }
-        }
-    }
-    return true;
-}
-
-// Beam Sweeping
-void ADAR1000Manager::startBeamSweeping() {
-    beam_sweeping_active_ = true;
-    current_beam_index_ = 0;
-    last_beam_update_time_ = HAL_GetTick();
-}
-
-void ADAR1000Manager::stopBeamSweeping() {
-    beam_sweeping_active_ = false;
-}
-
-void ADAR1000Manager::updateBeamPosition() {
-    if (!beam_sweeping_active_) return;
-
-    uint32_t current_time = HAL_GetTick();
-    const std::vector<BeamConfig>& sequence =
-        (current_mode_ == BeamDirection::TX) ? tx_beam_sequence_ : rx_beam_sequence_;
-
-    if (sequence.empty()) return;
-
-    if (current_time - last_beam_update_time_ >= beam_dwell_time_ms_) {
-        const BeamConfig& beam = sequence[current_beam_index_];
-        setCustomBeamPattern(beam.phase_settings, beam.gain_settings, current_mode_);
-
-        current_beam_index_ = (current_beam_index_ + 1) % sequence.size();
-        last_beam_update_time_ = current_time;
-    }
-}
-
-void ADAR1000Manager::setBeamSequence(const std::vector<BeamConfig>& sequence, BeamDirection direction) {
-    if (direction == BeamDirection::TX) {
-        tx_beam_sequence_ = sequence;
-    } else {
-        rx_beam_sequence_ = sequence;
-    }
-}
-
-void ADAR1000Manager::clearBeamSequence(BeamDirection direction) {
-    if (direction == BeamDirection::TX) {
-        tx_beam_sequence_.clear();
-    } else {
-        rx_beam_sequence_.clear();
-    }
-}
-
 // Monitoring and Diagnostics
 float ADAR1000Manager::readTemperature(uint8_t deviceIndex) {
     if (deviceIndex >= devices_.size() || !devices_[deviceIndex]->initialized) {
@@ -367,37 +136,6 @@ void ADAR1000Manager::writeRegister(uint8_t deviceIndex, uint32_t address, uint8
     adarWrite(deviceIndex, address, value, BROADCAST_OFF);
 }
 
-// Configuration
-void ADAR1000Manager::setSwitchSettlingTime(uint32_t us) {
-    switch_settling_time_us_ = us;
-}
-
-void ADAR1000Manager::setFastSwitchMode(bool enable) {
-    DIAG("BF", "setFastSwitchMode(%s)", enable ? "ON" : "OFF");
-    fast_switch_mode_ = enable;
-    if (enable) {
-        switch_settling_time_us_ = 10;
-        DIAG("BF", "  settling time = 10 us, enabling PA+LNA supplies and bias simultaneously");
-        enablePASupplies();
-        enableLNASupplies();
-        setPABias(true);
-        setLNABias(true);
-    } else {
-        switch_settling_time_us_ = 50;
-        DIAG("BF", "  settling time = 50 us");
-    }
-}
-
-void ADAR1000Manager::setBeamDwellTime(uint32_t ms) {
-    beam_dwell_time_ms_ = ms;
-}
-
-// Private helper methods (implementation continues...)
-// ... include all the private method implementations from your original file
-// ============================================================================
-// PRIVATE HELPER METHODS - Add these to the end of ADAR1000_Manager.cpp
-// ============================================================================
-
 bool ADAR1000Manager::initializeAllDevices() {
     DIAG_SECTION("BF INIT ALL DEVICES");
 
@@ -428,15 +166,42 @@ bool ADAR1000Manager::initializeSingleDevice(uint8_t deviceIndex) {
     DIAG("BF", "  dev[%u] set RAM bypass (bias+beam)", deviceIndex);
     adarSetRamBypass(deviceIndex, BROADCAST_OFF);
 
+    // Hand per-chirp T/R switching to the FPGA.
+    // Set TR_SOURCE (REG_SW_CONTROL bit 2) = 1 so the chip's internal
+    // RX_EN_OVERRIDE / TX_EN_OVERRIDE follow the external TR pin (driven by
+    // plfm_chirp_controller's adar_tr_x output). See ADAR1000 datasheet
+    // "Theory of Operation" -- SPI Control vs TR Pin Control.
+    // Without this write, the FPGA's TR pin is ignored and the chip stays
+    // in RX state (TR_SPI POR default).
+    DIAG("BF", "  dev[%u] SW_CONTROL: TR_SOURCE=1 (FPGA owns TR pin)", deviceIndex);
+    adarWrite(deviceIndex, REG_SW_CONTROL, (1 << 2), BROADCAST_OFF);
+
     // Initialize ADC
     DIAG("BF", "  dev[%u] enable ADC (2MHz clk)", deviceIndex);
     adarWrite(deviceIndex, REG_ADC_CONTROL, ADAR1000_ADC_2MHZ_CLK | ADAR1000_ADC_EN, BROADCAST_OFF);
 
     // Verify communication with scratchpad test
+    // Audit F-4.4: on SPI failure, previously marked the device initialized
+    // anyway, so downstream (e.g. PA enable) could drive PA gates out-of-spec
+    // on a dead bus. Now propagate the failure so initializeAllDevices aborts.
     DIAG("BF", "  dev[%u] verifying SPI communication...", deviceIndex);
     bool comms_ok = verifyDeviceCommunication(deviceIndex);
     if (!comms_ok) {
-        DIAG_WARN("BF", "  dev[%u] scratchpad verify FAILED but marking initialized anyway", deviceIndex);
+        DIAG_ERR("BF", "  dev[%u] scratchpad verify FAILED -- device NOT marked initialized", deviceIndex);
+        devices_[deviceIndex]->initialized = false;
+        return false;
+    }
+
+    // Initialize per-channel VGA gains to known defaults. POR leaves these
+    // undefined; without an explicit write, TX channels would not radiate at
+    // their nominal level and the AGC loop would have no known RX baseline to
+    // stride from. AGC overwrites RX gain dynamically once enabled; TX gain
+    // stays at this baseline (production has no per-channel TX gain loop).
+    DIAG("BF", "  dev[%u] init VGA gains (TX=0x%02X, RX=%u)",
+         deviceIndex, kDefaultTxVgaGain, kDefaultRxVgaGain);
+    for (uint8_t ch = 0; ch < 4; ++ch) {
+        adarSetTxVgaGain(deviceIndex, ch + 1, kDefaultTxVgaGain, BROADCAST_OFF);
+        adarSetRxVgaGain(deviceIndex, ch + 1, kDefaultRxVgaGain, BROADCAST_OFF);
     }
 
     devices_[deviceIndex]->initialized = true;
@@ -444,83 +209,96 @@ bool ADAR1000Manager::initializeSingleDevice(uint8_t deviceIndex) {
 }
 
 bool ADAR1000Manager::initializeADTR1107Sequence() {
-    DIAG_SECTION("ADTR1107 POWER SEQUENCE (9-step)");
+    /* GPIO + power-rail steps only. The original 9-step datasheet sequence
+     * also wrote ADAR1000 LNA/PA bias registers (Steps 5/7/9) before the
+     * ADAR soft reset later wiped them — those writes are now in
+     * applyADTRBiasDefaults(), called AFTER initializeAllDevices(). Step 8
+     * (enablePASupplies) is left here so the PA rail tracks the original
+     * bring-up order; the soft-reset window with PA rail ON and bias regs
+     * at POR-default 0V is bounded by setAllDevicesTXMode() at the end of
+     * initializeAllDevices() writing kPaBiasOperational and the subsequent
+     * applyADTRBiasDefaults() trim. See F-1.7 in the startup audit memory. */
+    DIAG_SECTION("ADTR1107 POWER SEQUENCE (rails + supplies)");
     uint32_t t0 = HAL_GetTick();
 
-	//Powering up ADTR1107 TX mode
     const uint8_t msg[] = "Starting ADTR1107 Power Sequence...\r\n";
     HAL_UART_Transmit(&huart3, msg, sizeof(msg) - 1, 1000);
 
-    // Step 1: Connect all GND pins to ground (assumed in hardware)
+    // Step 1: GND pins assumed in hardware.
     DIAG("BF", "Step 1: GND pins (hardware -- assumed connected)");
 
-    // Step 2: Set VDD_SW to 3.3V
+    // Step 2: VDD_SW -> 3.3V
     DIAG("BF", "Step 2: VDD_SW -> 3.3V");
     HAL_GPIO_WritePin(EN_P_3V3_VDD_SW_GPIO_Port, EN_P_3V3_VDD_SW_Pin, GPIO_PIN_SET);
     HAL_Delay(1);
 
-    // Step 3: Set VSS_SW to -3.3V
+    // Step 3: VSS_SW -> -3.3V
     DIAG("BF", "Step 3: VSS_SW -> -3.3V");
     HAL_GPIO_WritePin(EN_P_3V3_SW_GPIO_Port, EN_P_3V3_SW_Pin, GPIO_PIN_SET);
     HAL_Delay(1);
 
-    // Step 4: Set CTRL_SW to RX mode initially via GPIO
-    DIAG("BF", "Step 4: CTRL_SW -> RX (initial safe mode)");
-    setADTR1107Control(false); // RX mode
+    // Step 4: CTRL_SW. With TR_SOURCE=1 the chip will follow FPGA adar_tr_x
+    // once initializeSingleDevice has run; nothing to write here.
+    DIAG("BF", "Step 4: CTRL_SW -> follows FPGA adar_tr_x post-init (no SPI write)");
     HAL_Delay(1);
 
-    // Step 5: Set VGG_LNA to 0
-    DIAG("BF", "Step 5: VGG_LNA bias -> OFF (0x%02X)", kLnaBiasOff);
-    uint8_t lna_bias_voltage = kLnaBiasOff;
-    for (uint8_t dev = 0; dev < devices_.size(); ++dev) {
-        adarWrite(dev, REG_LNA_BIAS_ON, lna_bias_voltage, BROADCAST_OFF);
-        adarWrite(dev, REG_LNA_BIAS_OFF, kLnaBiasOff, BROADCAST_OFF);
-    }
-
-    // Step 6: Set VDD_LNA to 0V for TX mode
+    // Step 6: VDD_LNA -> 0V (disable ADTR LNA supply for TX path).
     DIAG("BF", "Step 6: VDD_LNA -> 0V (disable ADTR LNA supply)");
     HAL_GPIO_WritePin(EN_P_3V3_ADTR_GPIO_Port, EN_P_3V3_ADTR_Pin, GPIO_PIN_RESET);
     HAL_Delay(2);
 
-    // Step 7: Set VGG_PA to safe negative voltage (PA off for TX mode)
-    /*A 0x00 value in the
-    on or off bias registers, correspond to a 0 V output. A 0xFF in the
-    on or off bias registers correspond to a −4.8 V output.*/
-    DIAG("BF", "Step 7: VGG_PA -> safe bias 0x%02X (~ -1.75V, PA off)", kPaBiasTxSafe);
-    uint8_t safe_pa_bias = kPaBiasTxSafe; // Safe negative voltage (-1.75V) to keep PA off
-    for (uint8_t dev = 0; dev < devices_.size(); ++dev) {
-        adarWrite(dev, REG_PA_CH1_BIAS_ON, safe_pa_bias, BROADCAST_OFF);
-        adarWrite(dev, REG_PA_CH2_BIAS_ON, safe_pa_bias, BROADCAST_OFF);
-        adarWrite(dev, REG_PA_CH3_BIAS_ON, safe_pa_bias, BROADCAST_OFF);
-        adarWrite(dev, REG_PA_CH4_BIAS_ON, safe_pa_bias, BROADCAST_OFF);
-    }
-    HAL_Delay(10);
-
-    // Step 8: Set VDD_PA to 0V (PA powered up for TX mode)
+    // Step 8: Enable PA supplies. Bias-register writes happen in
+    // applyADTRBiasDefaults() AFTER the soft-reset-driven init.
     DIAG("BF", "Step 8: Enable PA supplies (VDD_PA)");
     enablePASupplies();
     HAL_Delay(50);
 
-    // Step 9: Adjust VGG_PA voltage between −1.75 V and −0.25 V to achieve the desired IDQ_PA=220mA
-    //Set VGG_PA to safe negative voltage (PA off for TX mode)
-    /*A 0x00 value in the
-    on or off bias registers, correspond to a 0 V output. A 0xFF in the
-    on or off bias registers correspond to a −4.8 V output.*/
-    DIAG("BF", "Step 9: VGG_PA -> Idq cal bias 0x%02X (~ -0.24V, target 220mA)", kPaBiasIdqCalibration);
-    uint8_t Idq_pa_bias = kPaBiasIdqCalibration; // Safe negative voltage (-0.2447V) to keep PA off
+    DIAG_ELAPSED("BF", "ADTR1107 power sequence (rails)", t0);
+
+    const uint8_t success[] = "ADTR1107 power sequence (rails) completed.\r\n";
+    HAL_UART_Transmit(&huart3, success, sizeof(success) - 1, 1000);
+
+    return true;
+}
+
+bool ADAR1000Manager::applyADTRBiasDefaults() {
+    /* F-1.7: re-emit the LNA-off + PA-safe + PA-Idq-cal bias values that the
+     * original 9-step ADTR1107 sequence wrote in Steps 5/7/9. Must be called
+     * AFTER initializeAllDevices() because adarSoftReset() in
+     * initializeSingleDevice wipes every register to POR-default 0V. */
+    DIAG_SECTION("ADTR1107 BIAS DEFAULTS (post-init)");
+    uint32_t t0 = HAL_GetTick();
+
+    // Step 5: VGG_LNA -> OFF (both ON and OFF bias registers).
+    DIAG("BF", "Step 5: VGG_LNA bias -> OFF (0x%02X)", kLnaBiasOff);
     for (uint8_t dev = 0; dev < devices_.size(); ++dev) {
-        adarWrite(dev, REG_PA_CH1_BIAS_ON, Idq_pa_bias, BROADCAST_OFF);
-        adarWrite(dev, REG_PA_CH2_BIAS_ON, Idq_pa_bias, BROADCAST_OFF);
-        adarWrite(dev, REG_PA_CH3_BIAS_ON, Idq_pa_bias, BROADCAST_OFF);
-        adarWrite(dev, REG_PA_CH4_BIAS_ON, Idq_pa_bias, BROADCAST_OFF);
+        adarWrite(dev, REG_LNA_BIAS_ON, kLnaBiasOff, BROADCAST_OFF);
+        adarWrite(dev, REG_LNA_BIAS_OFF, kLnaBiasOff, BROADCAST_OFF);
+    }
+
+    // Step 7: VGG_PA -> safe negative voltage. ADAR1000 datasheet:
+    // 0x00 -> 0 V, 0xFF -> -4.8 V on bias output; kPaBiasTxSafe (~ -1.75 V)
+    // keeps the ADTR1107 PA off while we settle.
+    DIAG("BF", "Step 7: VGG_PA -> safe bias 0x%02X (~ -1.75V, PA off)", kPaBiasTxSafe);
+    for (uint8_t dev = 0; dev < devices_.size(); ++dev) {
+        adarWrite(dev, REG_PA_CH1_BIAS_ON, kPaBiasTxSafe, BROADCAST_OFF);
+        adarWrite(dev, REG_PA_CH2_BIAS_ON, kPaBiasTxSafe, BROADCAST_OFF);
+        adarWrite(dev, REG_PA_CH3_BIAS_ON, kPaBiasTxSafe, BROADCAST_OFF);
+        adarWrite(dev, REG_PA_CH4_BIAS_ON, kPaBiasTxSafe, BROADCAST_OFF);
     }
     HAL_Delay(10);
 
-    DIAG_ELAPSED("BF", "ADTR1107 power sequence", t0);
+    // Step 9: VGG_PA -> Idq cal bias (~ -0.24 V, IDQ_PA = 220 mA target).
+    DIAG("BF", "Step 9: VGG_PA -> Idq cal bias 0x%02X (~ -0.24V, target 220mA)", kPaBiasIdqCalibration);
+    for (uint8_t dev = 0; dev < devices_.size(); ++dev) {
+        adarWrite(dev, REG_PA_CH1_BIAS_ON, kPaBiasIdqCalibration, BROADCAST_OFF);
+        adarWrite(dev, REG_PA_CH2_BIAS_ON, kPaBiasIdqCalibration, BROADCAST_OFF);
+        adarWrite(dev, REG_PA_CH3_BIAS_ON, kPaBiasIdqCalibration, BROADCAST_OFF);
+        adarWrite(dev, REG_PA_CH4_BIAS_ON, kPaBiasIdqCalibration, BROADCAST_OFF);
+    }
+    HAL_Delay(10);
 
-    const uint8_t success[] = "ADTR1107 power sequence completed.\r\n";
-    HAL_UART_Transmit(&huart3, success, sizeof(success) - 1, 1000);
-
+    DIAG_ELAPSED("BF", "ADTR1107 bias defaults", t0);
     return true;
 }
 
@@ -538,10 +316,8 @@ bool ADAR1000Manager::setAllDevicesTXMode() {
         adarWrite(dev, REG_TX_ENABLES, 0x0F, BROADCAST_OFF); // Enable all 4 channels
         adarSetTxBias(dev, BROADCAST_OFF);
 
-        devices_[dev]->current_mode = BeamDirection::TX;
         DIAG("BF", "  dev[%u] TX mode set (enables=0x0F, bias applied)", dev);
     }
-    current_mode_ = BeamDirection::TX;
     return true;
 }
 
@@ -558,17 +334,14 @@ bool ADAR1000Manager::setAllDevicesRXMode() {
         // Enable RX channels
         adarWrite(dev, REG_RX_ENABLES, 0x0F, BROADCAST_OFF); // Enable all 4 channels
 
-        devices_[dev]->current_mode = BeamDirection::RX;
         DIAG("BF", "  dev[%u] RX mode set (enables=0x0F)", dev);
     }
-    current_mode_ = BeamDirection::RX;
     return true;
 }
 
 void ADAR1000Manager::setADTR1107Mode(BeamDirection direction) {
     if (direction == BeamDirection::TX) {
         DIAG_SECTION("ADTR1107 -> TX MODE");
-        setADTR1107Control(true); // TX mode
 
         // Step 1: Disable LNA power first
         DIAG("BF", "  Disable LNA supplies");
@@ -598,18 +371,21 @@ void ADAR1000Manager::setADTR1107Mode(BeamDirection direction) {
         }
         HAL_Delay(5);
 
-        // Step 5: Set TR switch to TX mode
-        DIAG("BF", "  TR switch -> TX (TR_SOURCE=1, BIAS_EN)");
+        // Step 5: TR switch state is FPGA-driven. TR_SOURCE=1 is set once in
+        // initializeSingleDevice, so the chip already follows adar_tr_x.
+        // Audit F-6.3: clear LNA_BIAS_OUT_EN before asserting BIAS_EN so a
+        // prior RX-armed state can't leave both PA and LNA bias outputs hot
+        // simultaneously through a TX→RX→TX (or RX→TX) transition.
+        DIAG("BF", "  clear LNA_BIAS_OUT_EN, set BIAS_EN (TR source still = FPGA adar_tr_x)");
         for (uint8_t dev = 0; dev < devices_.size(); ++dev) {
-            adarSetBit(dev, REG_SW_CONTROL, 2, BROADCAST_OFF); // TR_SOURCE = 1 (TX)
-            adarSetBit(dev, REG_MISC_ENABLES, 5, BROADCAST_OFF); // BIAS_EN
+            adarResetBit(dev, REG_MISC_ENABLES, 4, BROADCAST_OFF); // LNA_BIAS_OUT_EN -> 0
+            adarSetBit(dev, REG_MISC_ENABLES, 5, BROADCAST_OFF);   // BIAS_EN -> 1
         }
         DIAG("BF", "  ADTR1107 TX mode complete");
 
     } else {
         // RECEIVE MODE: Enable LNA, Disable PA
         DIAG_SECTION("ADTR1107 -> RX MODE");
-        setADTR1107Control(false); // RX mode
 
         // Step 1: Disable PA power first
         DIAG("BF", "  Disable PA supplies");
@@ -640,36 +416,19 @@ void ADAR1000Manager::setADTR1107Mode(BeamDirection direction) {
         }
         HAL_Delay(5);
 
-        // Step 5: Set TR switch to RX mode
-        DIAG("BF", "  TR switch -> RX (TR_SOURCE=0, LNA_BIAS_OUT_EN)");
+        // Step 5: TR switch state is FPGA-driven (TR_SOURCE left at 1).
+        // Audit F-6.3: clear BIAS_EN before asserting LNA_BIAS_OUT_EN to avoid
+        // both PA and LNA bias outputs being enabled at the same time on a
+        // TX→RX (or RX→TX→RX) transition.
+        DIAG("BF", "  clear BIAS_EN, set LNA_BIAS_OUT_EN (TR source still = FPGA adar_tr_x)");
         for (uint8_t dev = 0; dev < devices_.size(); ++dev) {
-            adarResetBit(dev, REG_SW_CONTROL, 2, BROADCAST_OFF); // TR_SOURCE = 0 (RX)
-            adarSetBit(dev, REG_MISC_ENABLES, 4, BROADCAST_OFF); // LNA_BIAS_OUT_EN
+            adarResetBit(dev, REG_MISC_ENABLES, 5, BROADCAST_OFF); // BIAS_EN -> 0
+            adarSetBit(dev, REG_MISC_ENABLES, 4, BROADCAST_OFF);   // LNA_BIAS_OUT_EN -> 1
         }
         DIAG("BF", "  ADTR1107 RX mode complete");
     }
 }
 
-void ADAR1000Manager::setADTR1107Control(bool tx_mode) {
-    DIAG("BF", "setADTR1107Control(%s): setting TR switch on all %u devices, settling %lu us",
-         tx_mode ? "TX" : "RX", (unsigned)devices_.size(), (unsigned long)switch_settling_time_us_);
-    for (uint8_t dev = 0; dev < devices_.size(); ++dev) {
-        setTRSwitchPosition(dev, tx_mode);
-    }
-    delayUs(switch_settling_time_us_);
-}
-
-void ADAR1000Manager::setTRSwitchPosition(uint8_t deviceIndex, bool tx_mode) {
-    if (tx_mode) {
-        // TX mode: Set TR_SOURCE = 1
-        adarSetBit(deviceIndex, REG_SW_CONTROL, 2, BROADCAST_OFF);
-    } else {
-        // RX mode: Set TR_SOURCE = 0
-        adarResetBit(deviceIndex, REG_SW_CONTROL, 2, BROADCAST_OFF);
-    }
-}
-
-// Add the new public method
 bool ADAR1000Manager::setCustomBeamPattern16(const uint8_t phase_pattern[16], BeamDirection direction) {
     for (uint8_t dev = 0; dev < 4; ++dev) {
         for (uint8_t ch = 0; ch < 4; ++ch) {
@@ -708,49 +467,22 @@ void ADAR1000Manager::disableLNASupplies() {
     HAL_GPIO_WritePin(EN_P_3V3_ADTR_GPIO_Port, EN_P_3V3_ADTR_Pin, GPIO_PIN_RESET);
 }
 
-void ADAR1000Manager::setPABias(bool enable) {
-    uint8_t pa_bias = enable ? kPaBiasOperational : kPaBiasRxSafe; // Operational vs safe bias
-    DIAG("BF", "setPABias(%s): bias=0x%02X", enable ? "ON" : "OFF", pa_bias);
-
-    for (uint8_t dev = 0; dev < devices_.size(); ++dev) {
-        adarWrite(dev, REG_PA_CH1_BIAS_ON, pa_bias, BROADCAST_OFF);
-        adarWrite(dev, REG_PA_CH2_BIAS_ON, pa_bias, BROADCAST_OFF);
-        adarWrite(dev, REG_PA_CH3_BIAS_ON, pa_bias, BROADCAST_OFF);
-        adarWrite(dev, REG_PA_CH4_BIAS_ON, pa_bias, BROADCAST_OFF);
-    }
-}
-
-void ADAR1000Manager::setLNABias(bool enable) {
-    uint8_t lna_bias = enable ? kLnaBiasOperational : kLnaBiasOff; // Operational vs off
-    DIAG("BF", "setLNABias(%s): bias=0x%02X", enable ? "ON" : "OFF", lna_bias);
-
-    for (uint8_t dev = 0; dev < devices_.size(); ++dev) {
-        adarWrite(dev, REG_LNA_BIAS_ON, lna_bias, BROADCAST_OFF);
-    }
-}
-
 void ADAR1000Manager::delayUs(uint32_t microseconds) {
-    // Simple implementation - for F7 @ 216MHz, each loop ~7 cycles ≈ 0.032us
-    volatile uint32_t cycles = microseconds * 10; // Adjust this multiplier for your clock
-    while (cycles--) {
-        __NOP();
+    // Audit F-4.7: the prior implementation was a calibrated __NOP() busy-loop
+    // that silently drifted with compiler optimization, cache state, and flash
+    // wait-states. The ADAR1000 PLL/TX settling times require a real clock, so
+    // we poll the DWT cycle counter instead. One-time TRCENA/CYCCNTENA enable
+    // is idempotent; subsequent calls skip the init branch via DWT->CTRL read.
+    if ((DWT->CTRL & DWT_CTRL_CYCCNTENA_Msk) == 0U) {
+        CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+        DWT->CYCCNT       = 0U;
+        DWT->CTRL        |= DWT_CTRL_CYCCNTENA_Msk;
     }
-}
-
-void ADAR1000Manager::calculatePhaseSettings(float angle_degrees, uint8_t phase_settings[4]) {
-    const float freq = 10.5e9;
-    const float c = 3e8;
-    const float wavelength = c / freq;
-    const float element_spacing = wavelength / 2;
-
-    float angle_rad = angle_degrees * M_PI / 180.0;
-    float phase_shift = (2 * M_PI * element_spacing * sin(angle_rad)) / wavelength;
-
-    for (int i = 0; i < 4; ++i) {
-        float element_phase = i * phase_shift;
-        while (element_phase < 0) element_phase += 2 * M_PI;
-        while (element_phase >= 2 * M_PI) element_phase -= 2 * M_PI;
-        phase_settings[i] = static_cast<uint8_t>((element_phase / (2 * M_PI)) * 128);
+    const uint32_t cycles_per_us = SystemCoreClock / 1000000U;
+    const uint32_t start         = DWT->CYCCNT;
+    const uint32_t target        = microseconds * cycles_per_us;
+    while ((DWT->CYCCNT - start) < target) {
+        /* CYCCNT wraps cleanly modulo 2^32 — subtraction stays correct. */
     }
 }
 
@@ -795,14 +527,25 @@ void ADAR1000Manager::setChipSelect(uint8_t deviceIndex, bool state) {
 }
 
 void ADAR1000Manager::adarWrite(uint8_t deviceIndex, uint32_t mem_addr, uint8_t data, uint8_t broadcast) {
-    uint8_t instruction[3];
-
-    if (broadcast) {
-        instruction[0] = 0x08;
-    } else {
-        instruction[0] = ((devices_[deviceIndex]->dev_addr & 0x03) << 5);
+    // Audit F-4.1: the broadcast SPI opcode path (`instruction[0] = 0x08`)
+    // has never been exercised on silicon and is structurally questionable —
+    // setChipSelect() only toggles ONE device's CS line, so even if a caller
+    // opts into the broadcast opcode today, only the single selected chip
+    // actually sees the frame. Until a HIL test confirms multi-CS semantics,
+    // route every broadcast write through a per-device unicast loop. This
+    // preserves caller intent (all four devices take the write) and makes
+    // the dead opcode-0x08 path unreachable at runtime.
+    if (broadcast == BROADCAST_ON) {
+        DIAG_WARN("BF", "adarWrite: broadcast=1 lowered to per-device unicast (addr=0x%03lX data=0x%02X)",
+                  (unsigned long)mem_addr, data);
+        for (uint8_t d = 0; d < devices_.size(); ++d) {
+            adarWrite(d, mem_addr, data, BROADCAST_OFF);
+        }
+        return;
     }
 
+    uint8_t instruction[3];
+    instruction[0] = ((devices_[deviceIndex]->dev_addr & 0x03) << 5);
     instruction[0] |= (0x1F00 & mem_addr) >> 8;
     instruction[1] = (0xFF & mem_addr);
     instruction[2] = data;
@@ -835,12 +578,26 @@ uint8_t ADAR1000Manager::adarRead(uint8_t deviceIndex, uint32_t mem_addr) {
 }
 
 void ADAR1000Manager::adarSetBit(uint8_t deviceIndex, uint32_t mem_addr, uint8_t bit, uint8_t broadcast) {
+    // Audit F-4.2: broadcast-RMW is unsafe. The read samples a single device
+    // but the write fans out to all four, overwriting the other three with
+    // deviceIndex's state. Reject and surface the mistake.
+    if (broadcast == BROADCAST_ON) {
+        DIAG_ERR("BF", "adarSetBit: broadcast RMW is unsafe, ignored (dev=%u addr=0x%03lX bit=%u)",
+                 deviceIndex, (unsigned long)mem_addr, bit);
+        return;
+    }
     uint8_t temp = adarRead(deviceIndex, mem_addr);
     uint8_t data = temp | (1 << bit);
     adarWrite(deviceIndex, mem_addr, data, broadcast);
 }
 
 void ADAR1000Manager::adarResetBit(uint8_t deviceIndex, uint32_t mem_addr, uint8_t bit, uint8_t broadcast) {
+    // Audit F-4.2: see adarSetBit.
+    if (broadcast == BROADCAST_ON) {
+        DIAG_ERR("BF", "adarResetBit: broadcast RMW is unsafe, ignored (dev=%u addr=0x%03lX bit=%u)",
+                 deviceIndex, (unsigned long)mem_addr, bit);
+        return;
+    }
     uint8_t temp = adarRead(deviceIndex, mem_addr);
     uint8_t data = temp & ~(1 << bit);
     adarWrite(deviceIndex, mem_addr, data, broadcast);
@@ -868,11 +625,22 @@ void ADAR1000Manager::adarSetRamBypass(uint8_t deviceIndex, uint8_t broadcast) {
 }
 
 void ADAR1000Manager::adarSetRxPhase(uint8_t deviceIndex, uint8_t channel, uint8_t phase, uint8_t broadcast) {
+    // channel is 1-based (CH1..CH4) per API contract documented in
+    // ADAR1000_AGC.cpp and matching ADI datasheet terminology.
+    // Reject out-of-range early so a stale 0-based caller does not
+    // silently wrap to ((0-1) & 0x03) == 3 and write to CH4.
+    // See issue #90.
+    if (channel < 1 || channel > 4) {
+        DIAG("BF", "adarSetRxPhase: channel %u out of range [1..4], ignored", channel);
+        return;
+    }
     uint8_t i_val = VM_I[phase % 128];
     uint8_t q_val = VM_Q[phase % 128];
 
-    uint32_t mem_addr_i = REG_CH1_RX_PHS_I + (channel & 0x03) * 2;
-    uint32_t mem_addr_q = REG_CH1_RX_PHS_Q + (channel & 0x03) * 2;
+    // Subtract 1 to convert 1-based channel to 0-based register offset
+    // before masking. See issue #90.
+    uint32_t mem_addr_i = REG_CH1_RX_PHS_I + ((channel - 1) & 0x03) * 2;
+    uint32_t mem_addr_q = REG_CH1_RX_PHS_Q + ((channel - 1) & 0x03) * 2;
 
     adarWrite(deviceIndex, mem_addr_i, i_val, broadcast);
     adarWrite(deviceIndex, mem_addr_q, q_val, broadcast);
@@ -880,25 +648,40 @@ void ADAR1000Manager::adarSetRxPhase(uint8_t deviceIndex, uint8_t channel, uint8
 }
 
 void ADAR1000Manager::adarSetTxPhase(uint8_t deviceIndex, uint8_t channel, uint8_t phase, uint8_t broadcast) {
+    // channel is 1-based (CH1..CH4). See issue #90.
+    if (channel < 1 || channel > 4) {
+        DIAG("BF", "adarSetTxPhase: channel %u out of range [1..4], ignored", channel);
+        return;
+    }
     uint8_t i_val = VM_I[phase % 128];
     uint8_t q_val = VM_Q[phase % 128];
 
-    uint32_t mem_addr_i = REG_CH1_TX_PHS_I + (channel & 0x03) * 2;
-    uint32_t mem_addr_q = REG_CH1_TX_PHS_Q + (channel & 0x03) * 2;
+    uint32_t mem_addr_i = REG_CH1_TX_PHS_I + ((channel - 1) & 0x03) * 2;
+    uint32_t mem_addr_q = REG_CH1_TX_PHS_Q + ((channel - 1) & 0x03) * 2;
 
     adarWrite(deviceIndex, mem_addr_i, i_val, broadcast);
     adarWrite(deviceIndex, mem_addr_q, q_val, broadcast);
-    adarWrite(deviceIndex, REG_LOAD_WORKING, 0x1, broadcast);
+    adarWrite(deviceIndex, REG_LOAD_WORKING, LD_WRK_REGS_LDTX_OVERRIDE, broadcast);
 }
 
 void ADAR1000Manager::adarSetRxVgaGain(uint8_t deviceIndex, uint8_t channel, uint8_t gain, uint8_t broadcast) {
-    uint32_t mem_addr = REG_CH1_RX_GAIN + (channel & 0x03);
+    // channel is 1-based (CH1..CH4). See issue #90.
+    if (channel < 1 || channel > 4) {
+        DIAG("BF", "adarSetRxVgaGain: channel %u out of range [1..4], ignored", channel);
+        return;
+    }
+    uint32_t mem_addr = REG_CH1_RX_GAIN + ((channel - 1) & 0x03);
     adarWrite(deviceIndex, mem_addr, gain, broadcast);
     adarWrite(deviceIndex, REG_LOAD_WORKING, 0x1, broadcast);
 }
 
 void ADAR1000Manager::adarSetTxVgaGain(uint8_t deviceIndex, uint8_t channel, uint8_t gain, uint8_t broadcast) {
-    uint32_t mem_addr = REG_CH1_TX_GAIN + (channel & 0x03);
+    // channel is 1-based (CH1..CH4). See issue #90.
+    if (channel < 1 || channel > 4) {
+        DIAG("BF", "adarSetTxVgaGain: channel %u out of range [1..4], ignored", channel);
+        return;
+    }
+    uint32_t mem_addr = REG_CH1_TX_GAIN + ((channel - 1) & 0x03);
     adarWrite(deviceIndex, mem_addr, gain, broadcast);
     adarWrite(deviceIndex, REG_LOAD_WORKING, LD_WRK_REGS_LDTX_OVERRIDE, broadcast);
 }

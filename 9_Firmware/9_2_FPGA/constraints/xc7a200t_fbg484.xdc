@@ -24,12 +24,12 @@
 #
 # Pin Count Summary:
 #   Bank 13: 17 used / 35 available (18 spare)
-#   Bank 14: 19 used / 50 available (31 spare)
+#   Bank 14: 21 used / 50 available (29 spare)
 #   Bank 15: 27 used / 50 available (23 spare)
 #   Bank 16: 50 used / 50 available (0 spare)
 #   Bank 34: 19 used / 50 available (31 spare)
 #   Bank 35: 50 used / 50 available (0 spare)
-#   TOTAL:  182 used / 285 available
+#   TOTAL:  184 used / 285 available
 #
 # Key Differences from Upstream (XC7A50T-FTG256):
 #   1. ADC uses LVDS_25 (2.5V VCCO) instead of LVDS_33 (better signal quality)
@@ -134,6 +134,27 @@ set_property IOSTANDARD LVDS_25 [get_ports {adc_d_p[*]}]
 set_property IOSTANDARD LVDS_25 [get_ports {adc_d_n[*]}]
 set_property DIFF_TERM TRUE [get_ports {adc_d_p[*]}]
 
+# --------------------------------------------------------------------------
+# Audit F-0.1 / C-15: AD9484 OR (overrange) LVDS pair
+# Pins: U20/V20 = IO_L11P/L11N_T1_SRCC_14 (same T1 clock tile as adc_dco on
+# L12_MRCC at W19/W20). Co-locating OR in T1 keeps the IBUFDS→BUFIO→IFF
+# capture topology identical to adc_d_p[*] (both are AD9484 SDR LVDS — see
+# AUDIT-C4 in ad9484_interface_400m.v; an earlier comment incorrectly
+# called this DDR).
+# This is the FPGA-team RECOMMENDATION for the production PCB (NEW design);
+# the PCB designer must route AD9484 OR+ → U20 and OR− → V20.
+# AD9484 datasheet: pin 23 = OR+ (LVDS_OUTPUT_OR_P), pin 24 = OR− (LVDS_OUTPUT_OR_N).
+# (50T board uses M6/N6 = L19_T3 on FTG256 — different package, different
+# tile, but same end-to-end IBUFDS→BUFIO→IFF topology in RTL.
+# Hold false_path on adc_or_p is applied in adc_clk_mmcm.xdc.)
+# --------------------------------------------------------------------------
+set_property PACKAGE_PIN U20 [get_ports {adc_or_p}]
+set_property PACKAGE_PIN V20 [get_ports {adc_or_n}]
+set_property IOSTANDARD LVDS_25 [get_ports {adc_or_p}]
+set_property IOSTANDARD LVDS_25 [get_ports {adc_or_n}]
+set_property DIFF_TERM TRUE [get_ports {adc_or_p}]
+set_property DIFF_TERM TRUE [get_ports {adc_or_n}]
+
 # ADC Power Down — single-ended, Bank 14 (LVCMOS25 matches bank VCCO)
 # Pin: P20 = IO_0_14
 set_property PACKAGE_PIN P20 [get_ports {adc_pwdn}]
@@ -208,14 +229,13 @@ set_property IOSTANDARD LVCMOS33 [get_ports {stm32_*_3v3}]
 # STM32 DIG BUS — Control signals (Bank 15, VCCO = 3.3V)
 # ============================================================================
 # Pin: L18 = IO_L16N_T2_A27_15
-set_property PACKAGE_PIN L18 [get_ports {stm32_new_chirp}]
-# Pin: N18 = IO_L17P_T2_A26_15
-set_property PACKAGE_PIN N18 [get_ports {stm32_new_elevation}]
-# Pin: N19 = IO_L17N_T2_A25_15
-set_property PACKAGE_PIN N19 [get_ports {stm32_new_azimuth}]
+set_property PACKAGE_PIN L18 [get_ports {stm32_beam_ready}]
+# N18 / N19 retired in PR-AB.b expanded — formerly stm32_new_elevation /
+# stm32_new_azimuth. MCU side init is also stripped (see commit 3); the
+# pins default to high-Z inputs after MCU reset.
 # Pin: N20 = IO_L18P_T2_A24_15
 set_property PACKAGE_PIN N20 [get_ports {stm32_mixers_enable}]
-set_property IOSTANDARD LVCMOS33 [get_ports {stm32_new_*}]
+set_property IOSTANDARD LVCMOS33 [get_ports {stm32_beam_ready}]
 set_property IOSTANDARD LVCMOS33 [get_ports {stm32_mixers_enable}]
 
 # ============================================================================
@@ -548,7 +568,16 @@ set_false_path -hold -from [get_clocks clk_120m_dac] -to [get_clocks dac_clk_fwd
 # --------------------------------------------------------------------------
 # FT601 output delay relative to ODDR-forwarded clock
 # --------------------------------------------------------------------------
-# ft601_clk_out is now forwarded via ODDR from ft601_clk_in BUFG output.
+# VARIANT STRATEGY: this is the PRODUCTION-board approach. The TE0713/TE0701
+# FMC dev variant uses a DIFFERENT strategy (set_max_delay -datapath_only,
+# no forwarded clock) because the UMFT601X-B FMC adapter has no return
+# path for ft601_clk_out — see constraints/te0713_te0701_umft601x.xdc
+# "FT601 output timing" section for the FMC rationale. Only ONE of these
+# XDCs should be included per build (set in the Vivado project per board
+# variant). Do NOT mix or both will fight each other (conflicting or
+# over-constrained timing on the same ports).
+#
+# ft601_clk_out is forwarded via ODDR from ft601_clk_in BUFG output.
 # Since both data FFs and clock ODDR are driven by the same BUFG, insertion
 # delays cancel. Output delay only needs to cover FT601 Tsu/Th + trace skew.
 #
@@ -611,6 +640,13 @@ set_false_path -from [get_clocks clk_120m_dac] -to [get_clocks clk_100m]
 # clk_100m ↔ ft601_clk_in: USB data interface has CDC synchronizers
 set_false_path -from [get_clocks clk_100m] -to [get_clocks ft601_clk_in]
 set_false_path -from [get_clocks ft601_clk_in] -to [get_clocks clk_100m]
+# ft601_txe is captured in BOTH the ft601_clk_in domain (write FSM in
+# usb_data_interface.v gates on `!ft601_txe`) AND the clk_100m domain
+# (cdc_single_bit synchronizer in radar_system_top.v drives status_reg[1]
+# for host telemetry). The set_input_delay on ft601_txe (earlier in this
+# file, in the FT601 input timing block) covers the ft601_clk_in capture;
+# this false_path covers the async port → clk_100m sync-FF path, which is
+# an explicit CDC and not source-synchronous to ft601_clk_in.
 set_false_path -from [get_ports {ft601_txe}] -to [all_registers -clock [get_clocks clk_100m]]
 
 # clk_120m_dac ↔ ft601_clk_in: no direct data path expected
@@ -620,6 +656,10 @@ set_false_path -from [get_clocks ft601_clk_in] -to [get_clocks clk_120m_dac]
 # adc_dco_p ↔ ft601_clk_in: no direct data path expected
 set_false_path -from [get_clocks adc_dco_p] -to [get_clocks ft601_clk_in]
 set_false_path -from [get_clocks ft601_clk_in] -to [get_clocks adc_dco_p]
+
+# MMCM 400 MHz domain ↔ FT601 USB clock (see adc_clk_mmcm.xdc for rationale)
+set_false_path -from [get_clocks clk_mmcm_out0] -to [get_clocks ft601_clk_in]
+set_false_path -from [get_clocks ft601_clk_in] -to [get_clocks clk_mmcm_out0]
 
 # Generated clock cross-domain paths:
 # dac_clk_fwd and ft601_clk_fwd are generated from their respective source
@@ -649,6 +689,13 @@ set_input_delay -clock [get_clocks adc_dco_p] -min 0.200 [get_ports {adc_d_p[*]}
 # DDR falling edge captures
 set_input_delay -clock [get_clocks adc_dco_p] -max 1.000 -clock_fall [get_ports {adc_d_p[*]}] -add_delay
 set_input_delay -clock [get_clocks adc_dco_p] -min 0.200 -clock_fall [get_ports {adc_d_p[*]}] -add_delay
+
+# AD9484 OR (overrange): same source-synchronous capture as adc_d_p[*] —
+# IBUFDS → BUFIO → IDDR. Mirror the adc_d_p timing exactly.
+set_input_delay -clock [get_clocks adc_dco_p] -max 1.000 [get_ports {adc_or_p}]
+set_input_delay -clock [get_clocks adc_dco_p] -min 0.200 [get_ports {adc_or_p}]
+set_input_delay -clock [get_clocks adc_dco_p] -max 1.000 -clock_fall [get_ports {adc_or_p}] -add_delay
+set_input_delay -clock [get_clocks adc_dco_p] -min 0.200 -clock_fall [get_ports {adc_or_p}] -add_delay
 
 # Hold waiver for BUFIO source-synchronous interface:
 # Vivado models BUFIO with ~2.8 ns clock insertion delay for STA purposes,
@@ -680,9 +727,13 @@ set_property IOB TRUE [get_cells -hierarchical -filter {NAME =~ *oddr_ft601_clk*
 set_property -quiet IOB TRUE [get_cells -hierarchical -filter {NAME =~ *usb_inst/ft601_data_out_reg*}]
 set_property -quiet IOB TRUE [get_cells -hierarchical -filter {NAME =~ *usb_inst/ft601_be_reg*}]
 set_property IOB TRUE [get_cells -hierarchical -filter {NAME =~ *usb_inst/ft601_wr_n_reg*}]
-# ft601_rd_n and ft601_oe_n are constant-1 (USB read not implemented) —
-# Vivado removes the registers via constant propagation. Use -quiet to
-# suppress CRITICAL WARNING [Common 17-55] when the cells don't exist.
+# ft601_rd_n and ft601_oe_n are driven by the host-command read FSM
+# (RD_OE_ASSERT / RD_READING / RD_DEASSERT in usb_data_interface.v). They
+# carry real toggling traffic and are constrained by the set_output_delay
+# block above. -quiet stays because Vivado may consolidate the register
+# names during synthesis (retiming into the FSM state register), in which
+# case the filter returns no objects and the WARNING is benign — timing
+# is still met via the set_output_delay constraints.
 set_property -quiet IOB TRUE [get_cells -hierarchical -filter {NAME =~ *usb_inst/ft601_rd_n_reg*}]
 set_property -quiet IOB TRUE [get_cells -hierarchical -filter {NAME =~ *usb_inst/ft601_oe_n_reg*}]
 

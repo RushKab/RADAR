@@ -1,23 +1,21 @@
 """
 Cross-Layer Contract Tests
 ==========================
-Single pytest file orchestrating three tiers of verification:
+Single pytest file orchestrating two tiers of verification:
 
 Tier 1 — Static Contract Parsing:
   Compares Python, Verilog, and C source code at parse-time to catch
   opcode mismatches, bit-width errors, packet constant drift, and
   layout bugs like the status_words[0] 37-bit truncation.
 
-Tier 2 — Verilog Cosimulation (iverilog):
-  Compiles and runs tb_cross_layer_ft2232h.v, then parses its output
-  files (cmd_results.txt, data_packet.txt, status_packet.txt) and
-  runs Python parsers on the captured bytes to verify round-trip
-  correctness.
-
 Tier 3 — C Stub Execution:
   Compiles stm32_settings_stub.cpp, generates a binary settings
   packet from Python, runs the stub, and verifies all parsed field
   values match.
+
+(Tier 2 — Verilog cosimulation — was retired post-PR-G; the v1 TB no
+longer matched production. Equivalent v2 coverage lives in the FPGA
+regression's tb_usb_protocol_v2 and tb_system_opcodes.)
 
 The goal is to find UNKNOWN bugs by testing each layer against
 independently-derived ground truth — not just checking that two
@@ -26,12 +24,14 @@ layers agree (because both could be wrong).
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import struct
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
@@ -51,31 +51,20 @@ sys.path.insert(0, str(cp.GUI_DIR))
 # Helpers
 # ===================================================================
 
-IVERILOG = os.environ.get("IVERILOG", "iverilog")
-VVP = os.environ.get("VVP", "vvp")
 CXX = os.environ.get("CXX", "c++")
 
 # Check tool availability for conditional skipping
-_has_iverilog = Path(IVERILOG).exists() if "/" in IVERILOG else bool(
-    subprocess.run(["which", IVERILOG], capture_output=True).returncode == 0
-)
 _has_cxx = subprocess.run(
     [CXX, "--version"], capture_output=True
 ).returncode == 0
 
 # In CI, missing tools must be a hard failure — never silently skip.
 _in_ci = os.environ.get("GITHUB_ACTIONS") == "true"
-if _in_ci:
-    if not _has_iverilog:
-        raise RuntimeError(
-            "iverilog is required in CI but was not found. "
-            "Ensure 'apt-get install iverilog' ran and IVERILOG/VVP are on PATH."
-        )
-    if not _has_cxx:
-        raise RuntimeError(
-            "C++ compiler is required in CI but was not found. "
-            "Ensure build-essential is installed."
-        )
+if _in_ci and not _has_cxx:
+    raise RuntimeError(
+        "C++ compiler is required in CI but was not found. "
+        "Ensure build-essential is installed."
+    )
 
 
 def _strip_cxx_comments_and_strings(src: str) -> str:
@@ -180,6 +169,9 @@ GROUND_TRUTH_OPCODES = {
     0x14: ("host_short_listen_cycles", 16),
     0x15: ("host_chirps_per_elev", 6),
     0x16: ("host_gain_shift", 4),
+    0x17: ("host_medium_chirp_cycles", 16),   # PR-G G2.1
+    0x18: ("host_medium_listen_cycles", 16),  # PR-G G2.1
+    0x19: ("host_subframe_enable", 3),        # PR-U M-8
     0x20: ("host_range_mode", 2),
     0x21: ("host_cfar_guard", 4),
     0x22: ("host_cfar_train", 5),
@@ -193,8 +185,11 @@ GROUND_TRUTH_OPCODES = {
     0x2A: ("host_agc_attack", 4),
     0x2B: ("host_agc_decay", 4),
     0x2C: ("host_agc_holdoff", 4),
+    0x2D: ("host_cfar_alpha_soft", 8),        # PR-G G1
     0x30: ("host_self_test_trigger", 1),  # pulse
     0x31: ("host_status_request", 1),     # pulse
+    0x32: ("host_adc_pwdn", 1),               # PR-R M-3
+    0x33: ("host_adc_format", 2),             # PR-R M-4
     0xFF: ("host_status_request", 1),     # alias, pulse
 }
 
@@ -205,14 +200,22 @@ GROUND_TRUTH_RESET_DEFAULTS = {
     "host_long_chirp_cycles": 3000,
     "host_long_listen_cycles": 13700,
     "host_guard_cycles": 17540,
-    "host_short_chirp_cycles": 50,
-    "host_short_listen_cycles": 17450,
-    "host_chirps_per_elev": 32,
+    # PR-E V2: 1 us chirp / SHORT PRI 175 us (was 0.5 us legacy macros).
+    "host_short_chirp_cycles": 100,
+    "host_short_listen_cycles": 17400,
+    # PR-G G2.1 + PR-Q stagger: MEDIUM PRI 161 us (5 us chirp + 156 us listen).
+    "host_medium_chirp_cycles": 500,
+    "host_medium_listen_cycles": 15600,
+    # PR-U M-8: 3'b111 (SHORT|MEDIUM|LONG all on by default).
+    "host_subframe_enable": 7,
+    # m-6 (PR-S): bumped from 32 in PR-F.
+    "host_chirps_per_elev": 48,
     "host_gain_shift": 0,
     "host_range_mode": 0,
     "host_cfar_guard": 2,
     "host_cfar_train": 8,
     "host_cfar_alpha": 0x30,
+    "host_cfar_alpha_soft": 0x18,           # PR-F — 1.5 in Q4.4
     "host_cfar_mode": 0,
     "host_cfar_enable": 0,
     "host_mti_enable": 0,
@@ -222,11 +225,16 @@ GROUND_TRUTH_RESET_DEFAULTS = {
     "host_agc_attack": 1,
     "host_agc_decay": 1,
     "host_agc_holdoff": 4,
+    "host_adc_pwdn": 0,                     # PR-R M-3 — 1'b0 (ADC powered)
+    "host_adc_format": 0,                   # PR-R M-4 — 2'b00 (offset binary)
 }
 
 GROUND_TRUTH_PACKET_CONSTANTS = {
-    "data": {"header": 0xAA, "footer": 0x55, "size": 11},
-    "status": {"header": 0xBB, "footer": 0x55, "size": 26},
+    # Data packet retired as a fixed-size construct in PR-G (variable-length
+    # bulk frame). Only the status packet still has a single canonical size,
+    # so the cross-layer constants check now scopes to status only. The data
+    # layer is exercised via the 9-byte fixed header in TestTier1DataPacketLayout.
+    "status": {"header": 0xBB, "footer": 0x55, "size": 30},  # PR-G — was 26 in v1
 }
 
 
@@ -423,7 +431,10 @@ class TestTier1PacketConstants:
         """Python and Verilog packet constants must match each other."""
         py = cp.parse_python_packet_constants()
         v = cp.parse_verilog_packet_constants()
-        for ptype in ("data", "status"):
+        # Iterate over whatever the parsers expose. Post-PR-G that is just
+        # the status packet; if a future protocol re-introduces a fixed-size
+        # data packet, both parsers will surface it here automatically.
+        for ptype in py.keys() & v.keys():
             assert py[ptype].header == v[ptype].header
             assert py[ptype].footer == v[ptype].footer
             assert py[ptype].size == v[ptype].size
@@ -625,27 +636,450 @@ class TestTier1AgcCrossLayerInvariant:
         )
 
 
+# ===================================================================
+# ADAR1000 channel→register round-trip invariant (issue #90)
+# ===================================================================
+#
+# Ground-truth invariant crossing three system layers:
+#   Chip (datasheet) -> Driver (MCU helpers) -> Application (callers).
+#
+# For every logical element ch in {0,1,2,3} (hardware channels CH1..CH4),
+# the round-trip
+#     caller_expr(ch) --> helper_offset(channel) * stride --> base + off
+# must land on the physical register REG_CH{ch+1}_* defined in the ADI
+# ADAR1000 register map parsed from ADAR1000_Manager.h.
+#
+# Catches:
+#   * #90 channel rotation regardless of which side is fixed (caller OR helper).
+#   * Wrong stride (e.g. phase written with stride 1 instead of 2).
+#   * Bad mask (e.g. `channel & 0x07`, `channel & 0x01`).
+#   * Wrong base register in a helper.
+#   * New setter added with mismatched convention.
+#   * Caller moved to a file the test no longer scans (fails loudly).
+#
+# Cannot be defeated by:
+#   * Renaming/refactoring helper layout: the setter coverage test
+#     (`test_helper_sites_exist_for_all_setters`) catches missing parse.
+#   * Changing 0x03 to 3 or adding a named constant: the offset is
+#     evaluated symbolically via AST, not matched by regex.
+
+
+def _parse_adar_register_map(header_text):
+    """Extract `#define REG_CHn_(RX|TX)_(GAIN|PHS_I|PHS_Q)` values."""
+    regs = {}
+    for m in re.finditer(
+        r"^#define\s+(REG_CH[1-4]_(?:RX|TX)_(?:GAIN|PHS_I|PHS_Q))\s+(0x[0-9A-Fa-f]+)",
+        header_text,
+        re.MULTILINE,
+    ):
+        regs[m.group(1)] = int(m.group(2), 16)
+    return regs
+
+
+def _safe_eval_int_expr(expr, **variables):
+    """
+    Evaluate a small integer expression with +, -, *, &, |, ^, ~, <<, >>.
+    Python's & / | / ^ / ~ / << / >> have the same semantics as C for the
+    operand widths we care about here (uint8_t after the mask makes the
+    result fit in 0..3). No floating point, no function calls, no names
+    outside ``variables``.
+
+    SECURITY: ``expr`` MUST come from a trusted source -- specifically,
+    C/C++ source text under version control in this repository (e.g.
+    arguments parsed out of ``main.cpp``/``ADAR1000_AGC.cpp``).  Although
+    the AST whitelist below rejects function calls, attribute access,
+    subscripts, and any name not in ``variables``, ``eval`` is still
+    invoked on the compiled tree.  Do NOT pass user-supplied / network /
+    GUI input here.
+    """
+    tree = ast.parse(expr, mode="eval")
+    allowed = (
+        ast.Expression, ast.BinOp, ast.UnaryOp, ast.Constant,
+        ast.Name, ast.Load,
+        ast.Add, ast.Sub, ast.Mult, ast.Mod, ast.FloorDiv,
+        ast.BitAnd, ast.BitOr, ast.BitXor,
+        ast.USub, ast.UAdd, ast.Invert,
+        ast.LShift, ast.RShift,
+    )
+    for node in ast.walk(tree):
+        if not isinstance(node, allowed):
+            raise ValueError(
+                f"disallowed AST node {type(node).__name__!s} in `{expr}`"
+            )
+    return eval(
+        compile(tree, "<expr>", "eval"),
+        {"__builtins__": {}},
+        variables,
+    )
+
+
+def _extract_adar_helper_sites(manager_cpp, setter_names):
+    """
+    For each setter, locate the body of ``void ADAR1000Manager::<setter>``
+    and return a list of (setter, base_register, offset_expr_c, stride)
+    for every ``REG_CHn_XXX + <expr>`` memory-address assignment.
+    """
+    sites = []
+    for setter in setter_names:
+        m = re.search(
+            rf"void\s+ADAR1000Manager::{setter}\s*\([^)]*\)\s*\{{(.+?)^\}}",
+            manager_cpp,
+            re.MULTILINE | re.DOTALL,
+        )
+        if not m:
+            continue
+        body = m.group(1)
+        for access in re.finditer(
+            r"=\s*(REG_CH[1-4]_(?:RX|TX)_(?:GAIN|PHS_I|PHS_Q))\s*\+\s*([^;]+);",
+            body,
+        ):
+            base = access.group(1)
+            rhs = access.group(2).strip()
+            # Trailing `* <integer>` = stride multiplier (2 for phase I/Q).
+            stride_match = re.match(r"(.+?)\s*\*\s*(\d+)\s*$", rhs)
+            if stride_match:
+                offset_expr = stride_match.group(1).strip()
+                stride = int(stride_match.group(2))
+            else:
+                offset_expr = rhs
+                stride = 1
+            sites.append((setter, base, offset_expr, stride))
+    return sites
+
+
+# Method-definition line pattern: `[qualifier...] <ret-type> <Class>::<setter>(`
+# Covers: plain `void X::f(`, `inline void X::f(`, `static bool X::f(`, etc.
+_DEFN_RE = re.compile(
+    r"^\s*(?:inline\s+|static\s+|virtual\s+|constexpr\s+|explicit\s+)*"
+    r"(?:void|bool|uint\w+|int\w*|auto)\s+\S+::\w+\s*\("
+)
+
+
+def _extract_adar_caller_sites(sources, setter):
+    """
+    Find every call ``<obj>.<setter>(dev, <channel_expr>, ...)`` across
+    ``sources = [(filename, text), ...]``. Returns (filename, line_no,
+    channel_expr) for each. Skips function declarations/definitions.
+
+    Arg list up to matching `)`: restricted to a single line. All existing
+    call sites fit on one line; a future multi-line refactor would drop
+    callers from the scan, which the round-trip test surfaces loudly via
+    `assert callers` (rather than silently missing a site).
+    """
+    out = []
+    call_re = re.compile(rf"\b{setter}\s*\(([^;]*?)\)\s*;")
+    for filename, text in sources:
+        for line_no, line in enumerate(text.splitlines(), start=1):
+            # Skip method definition / declaration lines.
+            if _DEFN_RE.match(line):
+                continue
+            cm = call_re.search(line)
+            if not cm:
+                continue
+            args = _split_top_level_commas(cm.group(1))
+            if len(args) < 2:
+                continue
+            channel_expr = args[1].strip()
+            out.append((filename, line_no, channel_expr))
+    return out
+
+
+def _split_top_level_commas(text):
+    """Split on commas that sit at paren-depth 0 (ignores nested calls)."""
+    parts, depth, cur = [], 0, []
+    for ch in text:
+        if ch == "(":
+            depth += 1
+            cur.append(ch)
+        elif ch == ")":
+            depth -= 1
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        parts.append("".join(cur))
+    return parts
+
+
+class TestTier1Adar1000ChannelRegisterRoundTrip:
+    """
+    Cross-layer round-trip: caller channel expr -> helper offset formula
+    -> physical register address must equal REG_CH{ch+1}_* for every
+    caller and every ch in {0,1,2,3}.
+
+    See module-level block comment above and upstream issue #90.
+    """
+
+    _SETTERS = (
+        "adarSetRxPhase",
+        "adarSetTxPhase",
+        "adarSetRxVgaGain",
+        "adarSetTxVgaGain",
+    )
+
+    # Register base -> stride override. Parsed values of stride are
+    # trusted; this table is the independent ground truth for cross-check.
+    _EXPECTED_STRIDE: ClassVar[dict[str, int]] = {
+        "REG_CH1_RX_GAIN": 1,
+        "REG_CH1_TX_GAIN": 1,
+        "REG_CH1_RX_PHS_I": 2,
+        "REG_CH1_RX_PHS_Q": 2,
+        "REG_CH1_TX_PHS_I": 2,
+        "REG_CH1_TX_PHS_Q": 2,
+    }
+
+    @classmethod
+    def setup_class(cls):
+        cls.header_txt = (cp.MCU_LIB_DIR / "ADAR1000_Manager.h").read_text()
+        cls.manager_txt = (cp.MCU_LIB_DIR / "ADAR1000_Manager.cpp").read_text()
+        cls.reg_map = _parse_adar_register_map(cls.header_txt)
+        cls.helper_sites = _extract_adar_helper_sites(
+            cls.manager_txt, cls._SETTERS,
+        )
+        # Auto-discover every C++ TU under the MCU tree so a new caller
+        # added to e.g. a future ``ADAR1000_Calibration.cpp`` cannot
+        # silently escape the round-trip check (issue #90 reviewer note).
+        # Exclude any path containing a ``tests`` segment so this test
+        # does not parse its own fixtures.  The resulting list is
+        # deterministic (sorted) for reproducible parametrization.
+        scanned = []
+        seen = set()
+        for root in (cp.MCU_LIB_DIR, cp.MCU_CODE_DIR):
+            for path in sorted(root.rglob("*.cpp")):
+                if "tests" in path.parts:
+                    continue
+                if path in seen:
+                    continue
+                seen.add(path)
+                scanned.append((path.name, path.read_text()))
+        cls.sources = scanned
+        # Sanity: the two TUs known to call ADAR1000 setters at the time
+        # of issue #90 must be in scope.  If a future refactor renames or
+        # moves them this assert fires loudly rather than silently
+        # passing an empty round-trip.
+        scanned_names = {n for (n, _) in scanned}
+        for required in ("ADAR1000_AGC.cpp", "main.cpp", "ADAR1000_Manager.cpp"):
+            assert required in scanned_names, (
+                f"Auto-discovery missed `{required}`; check MCU_LIB_DIR / "
+                f"MCU_CODE_DIR roots in contract_parser.py."
+            )
+
+    # ---------- Tier A: chip ground truth ----------------------------
+
+    def test_register_map_gain_stride_is_one_per_channel(self):
+        """Datasheet invariant: RX/TX VGA gain registers are 1 byte apart."""
+        for kind in ("RX_GAIN", "TX_GAIN"):
+            for n in range(1, 4):
+                delta = (
+                    self.reg_map[f"REG_CH{n+1}_{kind}"]
+                    - self.reg_map[f"REG_CH{n}_{kind}"]
+                )
+                assert delta == 1, (
+                    f"ADAR1000 register map invariant broken: "
+                    f"REG_CH{n+1}_{kind} - REG_CH{n}_{kind} = {delta}, "
+                    f"datasheet says 1. Either the header was mis-edited "
+                    f"or ADI released a part with a different map."
+                )
+
+    def test_register_map_phase_stride_is_two_per_channel(self):
+        """Datasheet invariant: phase I/Q pairs occupy 2 bytes per channel."""
+        for kind in ("RX_PHS_I", "RX_PHS_Q", "TX_PHS_I", "TX_PHS_Q"):
+            for n in range(1, 4):
+                delta = (
+                    self.reg_map[f"REG_CH{n+1}_{kind}"]
+                    - self.reg_map[f"REG_CH{n}_{kind}"]
+                )
+                assert delta == 2, (
+                    f"ADAR1000 register map invariant broken: "
+                    f"REG_CH{n+1}_{kind} - REG_CH{n}_{kind} = {delta}, "
+                    f"datasheet says 2."
+                )
+
+    # ---------- Tier B: driver parses cleanly -------------------------
+
+    def test_helper_sites_exist_for_all_setters(self):
+        """Every channel-indexed setter must parse at least one register access."""
+        found = {s for (s, _, _, _) in self.helper_sites}
+        missing = set(self._SETTERS) - found
+        assert not missing, (
+            f"Helper parse failed for: {sorted(missing)}. "
+            f"Either a setter was renamed (update _SETTERS), moved out of "
+            f"ADAR1000_Manager.cpp (extend scan scope), or the register-"
+            f"access form changed beyond `REG_CHn_XXX + <expr>`. "
+            f"DO NOT weaken this test without reviewing issue #90."
+        )
+
+    def test_helper_parsed_stride_matches_datasheet(self):
+        """Parsed helper strides must match the datasheet register spacing."""
+        for setter, base, offset_expr, stride in self.helper_sites:
+            expected = self._EXPECTED_STRIDE.get(base)
+            assert expected is not None, (
+                f"{setter} writes to unrecognised base `{base}`. "
+                f"If ADI added a new channel-indexed register block, "
+                f"extend _EXPECTED_STRIDE with its datasheet stride."
+            )
+            assert stride == expected, (
+                f"{setter} helper uses stride {stride} for `{base}` "
+                f"(`{offset_expr} * {stride}`), datasheet says {expected}. "
+                f"Writes will overlap or skip channels."
+            )
+
+    # ---------- Tier C: round-trip to physical register ---------------
+
+    def test_all_callers_pass_one_based_channel(self):
+        """
+        INVARIANT: every caller's channel argument must, for ch in
+        {0,1,2,3}, evaluate to a 1-based ADI channel index in {1,2,3,4}.
+
+        The bug fixed in #90 was that helpers used ``channel & 0x03``
+        directly, so a caller passing bare ``ch`` (0..3) appeared to
+        work for ch=0..2 and silently aliased ch=3 onto CH4-then-CH1.
+        After the fix, helpers do ``(channel - 1) & 0x03`` and reject
+        ``channel < 1 || channel > 4``.  A future caller written as
+        ``adarSetRxPhase(dev, ch, ...)`` (bare 0-based) or
+        ``adarSetRxPhase(dev, 0, ...)`` (literal 0) would silently be
+        dropped by the bounds-check at runtime; this test catches it at
+        CI time instead.
+
+        The check intentionally lives one tier above the round-trip test
+        so the failure message points the reader at the API contract
+        (1-based per ADI datasheet & ADAR1000_AGC.cpp:76) rather than at
+        a register-arithmetic mismatch.
+        """
+        offenders = []
+        for setter in self._SETTERS:
+            callers = _extract_adar_caller_sites(self.sources, setter)
+            for filename, line_no, ch_expr in callers:
+                for ch in range(4):
+                    try:
+                        channel_val = _safe_eval_int_expr(ch_expr, ch=ch)
+                    except (NameError, KeyError, ValueError) as e:
+                        offenders.append(
+                            f"  - {filename}:{line_no} {setter}("
+                            f"…, `{ch_expr}`, …) -- ch={ch}: "
+                            f"unparseable ({e})"
+                        )
+                        continue
+                    if channel_val not in (1, 2, 3, 4):
+                        offenders.append(
+                            f"  - {filename}:{line_no} {setter}("
+                            f"…, `{ch_expr}`, …) -- ch={ch}: "
+                            f"channel={channel_val}, expected 1..4"
+                        )
+        assert not offenders, (
+            "ADAR1000 1-based channel API contract violated. The fix "
+            "for issue #90 requires every caller to pass channel in "
+            "{1,2,3,4} (CH1..CH4 per ADI datasheet). Bare 0-based ch "
+            "or a literal 0 will be silently dropped by the helper's "
+            "bounds check.  Offenders:\n" + "\n".join(offenders)
+        )
+
+    @pytest.mark.parametrize(
+        "setter",
+        [
+            "adarSetRxPhase",
+            "adarSetTxPhase",
+            "adarSetRxVgaGain",
+            "adarSetTxVgaGain",
+        ],
+    )
+    def test_round_trip_lands_on_intended_physical_channel(self, setter):
+        """
+        INVARIANT: for every caller of ``<setter>`` and every logical ch
+        in {0,1,2,3}, the effective register address equals
+        REG_CH{ch+1}_*. Catches #90 regardless of fix direction.
+        """
+        callers = _extract_adar_caller_sites(self.sources, setter)
+        assert callers, (
+            f"No callers of `{setter}` found. Either the test scope is "
+            f"incomplete (extend `setup_class.sources`) or the symbol was "
+            f"inlined/removed. A blind test is a dangerous test — "
+            f"investigate before weakening."
+        )
+        helpers = [
+            (b, e, s) for (nm, b, e, s) in self.helper_sites if nm == setter
+        ]
+        assert helpers, f"helper body for `{setter}` not parseable"
+
+        errors = []
+        for filename, line_no, ch_expr in callers:
+            for ch in range(4):
+                try:
+                    channel_val = _safe_eval_int_expr(ch_expr, ch=ch)
+                except (NameError, KeyError, ValueError) as e:
+                    pytest.fail(
+                        f"{filename}:{line_no}: caller channel expression "
+                        f"`{ch_expr}` uses symbol outside {{ch}} or a "
+                        f"disallowed operator ({e}). Extend "
+                        f"_safe_eval_int_expr variables or rewrite the "
+                        f"call site with a supported expression."
+                    )
+                for base_sym, offset_expr, stride in helpers:
+                    try:
+                        offset = _safe_eval_int_expr(
+                            offset_expr, channel=channel_val,
+                        )
+                    except (NameError, KeyError, ValueError) as e:
+                        pytest.fail(
+                            f"helper `{setter}` offset expr "
+                            f"`{offset_expr}` uses symbol outside "
+                            f"{{channel}} or a disallowed operator ({e}). "
+                            f"Extend _safe_eval_int_expr variables if new "
+                            f"driver state is introduced."
+                        )
+                    final = self.reg_map[base_sym] + offset * stride
+                    expected_sym = base_sym.replace("CH1", f"CH{ch + 1}")
+                    expected = self.reg_map[expected_sym]
+                    if final != expected:
+                        errors.append(
+                            f"  - {filename}:{line_no} {setter} "
+                            f"caller `{ch_expr}` | ch={ch} -> "
+                            f"channel={channel_val} -> "
+                            f"`{base_sym} + ({offset_expr})"
+                            f"{' * ' + str(stride) if stride != 1 else ''}`"
+                            f" = 0x{final:03X} "
+                            f"(expected {expected_sym} = 0x{expected:03X})"
+                        )
+        assert not errors, (
+            f"ADAR1000 channel round-trip FAILED for {setter} "
+            f"({len(errors)} mismatches) — writes routed to wrong physical "
+            f"channel. This is issue #90.\n" + "\n".join(errors)
+        )
+
+
 class TestTier1DataPacketLayout:
     """Verify data packet byte layout matches between Python and Verilog."""
 
     def test_verilog_data_mux_field_positions(self):
-        """Verilog data_pkt_byte mux must have correct byte positions."""
+        """
+        v2 frame header (PR-G): bytes 0-8 are a fixed prefix written by the
+        WR_FRAME_HEADER state. Bytes 0-2 are constants/flags (HEADER,
+        protocol version, flags byte) and the parser skips them. Bytes 3-8
+        carry three 16-bit fields the host needs before it can size the
+        variable sections that follow:
+          bytes 3-4  frame_number_snapshot
+          bytes 5-6  NUM_RANGE_BINS    (= RP_NUM_RANGE_BINS)
+          bytes 7-8  NUM_DOPPLER_BINS  (= RP_NUM_DOPPLER_BINS)
+        """
         v_fields = cp.parse_verilog_data_mux()
-        # Expected: range_profile at bytes 1-4 (32-bit), doppler_real 5-6,
-        #           doppler_imag 7-8, cfar 9
         field_map = {f.name: f for f in v_fields}
 
-        assert "range_profile" in field_map
-        rp = field_map["range_profile"]
-        assert rp.byte_start == 1 and rp.byte_end == 4 and rp.width_bits == 32
+        assert "frame_number_snapshot" in field_map, (
+            f"v2 header byte 3-4 must carry frame_number_snapshot; got {list(field_map)}"
+        )
+        fn = field_map["frame_number_snapshot"]
+        assert fn.byte_start == 3 and fn.byte_end == 4 and fn.width_bits == 16
 
-        assert "doppler_real" in field_map
-        dr = field_map["doppler_real"]
-        assert dr.byte_start == 5 and dr.byte_end == 6 and dr.width_bits == 16
+        assert "NUM_RANGE_BINS" in field_map
+        nr = field_map["NUM_RANGE_BINS"]
+        assert nr.byte_start == 5 and nr.byte_end == 6 and nr.width_bits == 16
 
-        assert "doppler_imag" in field_map
-        di = field_map["doppler_imag"]
-        assert di.byte_start == 7 and di.byte_end == 8 and di.width_bits == 16
+        assert "NUM_DOPPLER_BINS" in field_map
+        nd = field_map["NUM_DOPPLER_BINS"]
+        assert nd.byte_start == 7 and nd.byte_end == 8 and nd.width_bits == 16
 
     def test_python_data_packet_byte_positions(self):
         """Python parse_data_packet byte offsets must be correct."""
@@ -936,187 +1370,17 @@ class TestTier2Adar1000VmTableGroundTruth:
         )
 
 
-# ===================================================================
-# TIER 2: Verilog Cosimulation
-# ===================================================================
-
-@pytest.mark.skipif(not _has_iverilog, reason="iverilog not available")
-class TestTier2VerilogCosim:
-    """Compile and run the FT2232H TB, validate output against Python parsers."""
-
-    @pytest.fixture(scope="class")
-    def tb_results(self, tmp_path_factory):
-        """Compile and run TB once, return output file contents."""
-        workdir = tmp_path_factory.mktemp("verilog_cosim")
-
-        tb_path = THIS_DIR / "tb_cross_layer_ft2232h.v"
-        rtl_path = cp.FPGA_DIR / "usb_data_interface_ft2232h.v"
-        out_bin = workdir / "tb_cross_layer_ft2232h"
-
-        # Compile
-        result = subprocess.run(
-            [IVERILOG, "-o", str(out_bin), "-I", str(cp.FPGA_DIR),
-             str(tb_path), str(rtl_path)],
-            capture_output=True, text=True, timeout=30,
-        )
-        assert result.returncode == 0, f"iverilog compile failed:\n{result.stderr}"
-
-        # Run
-        result = subprocess.run(
-            [VVP, str(out_bin)],
-            capture_output=True, text=True, timeout=60,
-            cwd=str(workdir),
-        )
-        assert result.returncode == 0, f"vvp failed:\n{result.stderr}"
-
-        # Parse output
-        return {
-            "stdout": result.stdout,
-            "cmd_results": (workdir / "cmd_results.txt").read_text(),
-            "data_packet": (workdir / "data_packet.txt").read_text(),
-            "status_packet": (workdir / "status_packet.txt").read_text(),
-        }
-
-    def test_all_tb_tests_pass(self, tb_results):
-        """All Verilog TB internal checks must pass."""
-        stdout = tb_results["stdout"]
-        assert "ALL TESTS PASSED" in stdout, f"TB had failures:\n{stdout}"
-
-    def test_command_round_trip(self, tb_results):
-        """Verify every command decoded correctly by matching sent vs received."""
-        rows = _parse_hex_results(tb_results["cmd_results"])
-        assert len(rows) >= 20, f"Expected >= 20 command results, got {len(rows)}"
-
-        for row in rows:
-            assert len(row) == 6, f"Bad row format: {row}"
-            sent_op, sent_addr, sent_val = row[0], row[1], row[2]
-            got_op, got_addr, got_val = row[3], row[4], row[5]
-            assert sent_op == got_op, (
-                f"Opcode mismatch: sent 0x{sent_op} got 0x{got_op}"
-            )
-            assert sent_addr == got_addr, (
-                f"Addr mismatch: sent 0x{sent_addr} got 0x{got_addr}"
-            )
-            assert sent_val == got_val, (
-                f"Value mismatch: sent 0x{sent_val} got 0x{got_val}"
-            )
-
-    def test_data_packet_python_round_trip(self, tb_results):
-        """
-        Take the 11 bytes captured by the Verilog TB, run Python's
-        parse_data_packet() on them, verify the parsed values match
-        what was injected into the TB.
-        """
-        from radar_protocol import RadarProtocol
-
-        rows = _parse_hex_results(tb_results["data_packet"])
-        assert len(rows) == 11, f"Expected 11 data packet bytes, got {len(rows)}"
-
-        # Reconstruct raw bytes
-        raw = bytes(int(row[1], 16) for row in rows)
-        assert len(raw) == 11
-
-        parsed = RadarProtocol.parse_data_packet(raw)
-        assert parsed is not None, "parse_data_packet returned None"
-
-        # The TB injected: range_profile = 0xCAFE_BEEF = {Q=0xCAFE, I=0xBEEF}
-        #   doppler_real = 0x1234, doppler_imag = 0x5678
-        #   cfar_detection = 1
-        #
-        # range_q = 0xCAFE → signed = 0xCAFE - 0x10000 = -13570
-        # range_i = 0xBEEF → signed = 0xBEEF - 0x10000 = -16657
-        # doppler_i = 0x1234 → signed = 4660
-        # doppler_q = 0x5678 → signed = 22136
-
-        assert parsed["range_q"] == (0xCAFE - 0x10000), (
-            f"range_q: {parsed['range_q']} != {0xCAFE - 0x10000}"
-        )
-        assert parsed["range_i"] == (0xBEEF - 0x10000), (
-            f"range_i: {parsed['range_i']} != {0xBEEF - 0x10000}"
-        )
-        assert parsed["doppler_i"] == 0x1234, (
-            f"doppler_i: {parsed['doppler_i']} != {0x1234}"
-        )
-        assert parsed["doppler_q"] == 0x5678, (
-            f"doppler_q: {parsed['doppler_q']} != {0x5678}"
-        )
-        assert parsed["detection"] == 1, (
-            f"detection: {parsed['detection']} != 1"
-        )
-
-    def test_status_packet_python_round_trip(self, tb_results):
-        """
-        Take the 26 bytes captured by the Verilog TB, run Python's
-        parse_status_packet() on them, verify against injected values.
-        """
-        from radar_protocol import RadarProtocol
-
-        lines = tb_results["status_packet"].strip().splitlines()
-        # Filter out comments and status_words debug lines
-        rows = []
-        for line in lines:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            rows.append(line.split())
-
-        assert len(rows) == 26, f"Expected 26 status bytes, got {len(rows)}"
-
-        raw = bytes(int(row[1], 16) for row in rows)
-        assert len(raw) == 26
-
-        sr = RadarProtocol.parse_status_packet(raw)
-        assert sr is not None, "parse_status_packet returned None"
-
-        # Injected values (from TB):
-        #   status_cfar_threshold = 0xABCD
-        #   status_stream_ctrl = 3'b101 = 5
-        #   status_radar_mode = 2'b11 = 3
-        #   status_long_chirp = 0x1234
-        #   status_long_listen = 0x5678
-        #   status_guard = 0x9ABC
-        #   status_short_chirp = 0xDEF0
-        #   status_short_listen = 0xFACE
-        #   status_chirps_per_elev = 42
-        #   status_range_mode = 2'b10 = 2
-        #   status_self_test_flags = 5'b10101 = 21
-        #   status_self_test_detail = 0xA5
-        #   status_self_test_busy = 1
-        #   status_agc_current_gain = 7
-        #   status_agc_peak_magnitude = 200
-        #   status_agc_saturation_count = 15
-        #   status_agc_enable = 1
-
-        # Words 1-5 should be correct (no truncation bug)
-        assert sr.cfar_threshold == 0xABCD, f"cfar_threshold: 0x{sr.cfar_threshold:04X}"
-        assert sr.long_chirp == 0x1234, f"long_chirp: 0x{sr.long_chirp:04X}"
-        assert sr.long_listen == 0x5678, f"long_listen: 0x{sr.long_listen:04X}"
-        assert sr.guard == 0x9ABC, f"guard: 0x{sr.guard:04X}"
-        assert sr.short_chirp == 0xDEF0, f"short_chirp: 0x{sr.short_chirp:04X}"
-        assert sr.short_listen == 0xFACE, f"short_listen: 0x{sr.short_listen:04X}"
-        assert sr.chirps_per_elev == 42, f"chirps_per_elev: {sr.chirps_per_elev}"
-        assert sr.range_mode == 2, f"range_mode: {sr.range_mode}"
-        assert sr.self_test_flags == 21, f"self_test_flags: {sr.self_test_flags}"
-        assert sr.self_test_detail == 0xA5, f"self_test_detail: 0x{sr.self_test_detail:02X}"
-        assert sr.self_test_busy == 1, f"self_test_busy: {sr.self_test_busy}"
-
-        # AGC fields (word 4)
-        assert sr.agc_current_gain == 7, f"agc_current_gain: {sr.agc_current_gain}"
-        assert sr.agc_peak_magnitude == 200, f"agc_peak_magnitude: {sr.agc_peak_magnitude}"
-        assert sr.agc_saturation_count == 15, f"agc_saturation_count: {sr.agc_saturation_count}"
-        assert sr.agc_enable == 1, f"agc_enable: {sr.agc_enable}"
-
-        # Word 0: stream_ctrl should be 5 (3'b101)
-        assert sr.stream_ctrl == 5, (
-            f"stream_ctrl: {sr.stream_ctrl} != 5. "
-            f"Check status_words[0] bit positions."
-        )
-
-        # radar_mode should be 3 (2'b11)
-        assert sr.radar_mode == 3, (
-            f"radar_mode={sr.radar_mode} != 3. "
-            f"Check status_words[0] bit positions."
-        )
+# Tier 2 Verilog cosimulation (was tb_cross_layer_ft2232h.v) was retired
+# after PR-G v2: the v1 11-byte fixed data packet, 26-byte status packet,
+# and `cfar_detection` 1-bit input it exercised no longer exist on the
+# production module. Equivalent and stronger v2 coverage now lives in the
+# FPGA regression: `tb_usb_protocol_v2` (PR-G frame header v2, 30-byte
+# status with soft tier, FSM length consistency, MEDIUM ladder opcodes
+# 0x17/0x18 round-trip, opcode 0x2D byte-order) and `tb_system_opcodes`
+# (every host opcode dispatched through the FT2232H 4-cycle read FSM at
+# the radar_system_top integration level). Per-byte v2 header layout is
+# checked statically here by TestTier1DataPacketLayout against the actual
+# `case (wr_byte_idx[3:0])` in usb_data_interface_ft2232h.v.
 
 
 # ===================================================================

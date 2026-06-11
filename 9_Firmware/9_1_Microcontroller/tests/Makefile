@@ -51,8 +51,7 @@ TESTS_WITH_REAL := test_bug1_timed_sync_init_ordering \
                    test_bug4_phase_shift_before_check \
                    test_bug5_fine_phase_gpio_only \
                    test_bug9_platform_ops_null \
-                   test_bug10_spi_cs_not_toggled \
-                   test_bug15_htim3_dangling_extern
+                   test_bug10_spi_cs_not_toggled
 
 # Tests that only need mocks (extracted patterns / static analysis)
 TESTS_MOCK_ONLY := test_bug2_ad9523_double_setup \
@@ -65,6 +64,17 @@ TESTS_MOCK_ONLY := test_bug2_ad9523_double_setup \
 # Tests that are standalone (no mocks needed, pure logic)
 TESTS_STANDALONE := test_bug12_pa_cal_loop_inverted \
                     test_bug13_dac2_adc_buffer_mismatch \
+                    test_bug16_runradar_shadows_globals \
+                    test_mcu_a1_cooling_hysteresis \
+                    test_mcu_a7_emergency_persist \
+                    test_mcu_a5_pa_cal_gate \
+                    test_mcu_a6_recovery_dispatch \
+                    test_mcu_a2_mag_declination \
+                    test_mcu_a4_ocxo_warm_restart \
+                    test_audit_c17_bmp180_sentinel_and_cast \
+                    test_audit_cal_bmp180_begin \
+                    test_audit_imu_watchdog_cadence \
+                    test_audit_s10_dsp_stall_polling \
                     test_gap3_iwdg_config \
                     test_gap3_temperature_max \
                     test_gap3_idq_periodic_reread \
@@ -84,7 +94,7 @@ TESTS_GPS := test_um982_gps
 ALL_TESTS := $(TESTS_WITH_REAL) $(TESTS_MOCK_ONLY) $(TESTS_STANDALONE) $(TESTS_WITH_PLATFORM) $(TESTS_WITH_CXX) $(TESTS_GPS)
 
 .PHONY: all build test clean \
-        $(addprefix test_,bug1 bug2 bug3 bug4 bug5 bug6 bug7 bug8 bug9 bug10 bug11 bug12 bug13 bug14 bug15) \
+        $(addprefix test_,bug1 bug2 bug3 bug4 bug5 bug6 bug7 bug8 bug9 bug10 bug11 bug12 bug13 bug14) \
         test_gap3_estop test_gap3_iwdg test_gap3_temp test_gap3_idq test_gap3_order \
         test_gap3_overtemp test_gap3_wdog
 
@@ -154,6 +164,39 @@ test_bug12_pa_cal_loop_inverted: test_bug12_pa_cal_loop_inverted.c
 
 test_bug13_dac2_adc_buffer_mismatch: test_bug13_dac2_adc_buffer_mismatch.c
 	$(CC) $(CFLAGS) $< -lm -o $@
+
+test_bug16_runradar_shadows_globals: test_bug16_runradar_shadows_globals.c
+	$(CC) $(CFLAGS) $< -o $@
+
+test_mcu_a1_cooling_hysteresis: test_mcu_a1_cooling_hysteresis.c
+	$(CC) $(CFLAGS) $< -o $@
+
+test_mcu_a7_emergency_persist: test_mcu_a7_emergency_persist.c
+	$(CC) $(CFLAGS) $< -o $@
+
+test_mcu_a5_pa_cal_gate: test_mcu_a5_pa_cal_gate.c
+	$(CC) $(CFLAGS) $< -o $@
+
+test_mcu_a6_recovery_dispatch: test_mcu_a6_recovery_dispatch.c
+	$(CC) $(CFLAGS) $< -o $@
+
+test_mcu_a2_mag_declination: test_mcu_a2_mag_declination.c
+	$(CC) $(CFLAGS) $< -lm -o $@
+
+test_mcu_a4_ocxo_warm_restart: test_mcu_a4_ocxo_warm_restart.c
+	$(CC) $(CFLAGS) $< -o $@
+
+test_audit_c17_bmp180_sentinel_and_cast: test_audit_c17_bmp180_sentinel_and_cast.c
+	$(CC) $(CFLAGS) $< -lm -o $@
+
+test_audit_cal_bmp180_begin: test_audit_cal_bmp180_begin.c
+	$(CC) $(CFLAGS) $< -o $@
+
+test_audit_imu_watchdog_cadence: test_audit_imu_watchdog_cadence.c
+	$(CC) $(CFLAGS) $< -o $@
+
+test_audit_s10_dsp_stall_polling: test_audit_s10_dsp_stall_polling.c
+	$(CC) $(CFLAGS) $< -o $@
 
 # Gap-3 safety tests -- mock-only (needs spy log for GPIO sequence)
 test_gap3_emergency_stop_rails: test_gap3_emergency_stop_rails.c $(MOCK_OBJS)
@@ -257,9 +300,6 @@ test_bug13: test_bug13_dac2_adc_buffer_mismatch
 
 test_bug14: test_bug14_diag_section_args
 	./test_bug14_diag_section_args
-
-test_bug15: test_bug15_htim3_dangling_extern
-	./test_bug15_htim3_dangling_extern
 
 test_gap3_estop: test_gap3_emergency_stop_rails
 	./test_gap3_emergency_stop_rails

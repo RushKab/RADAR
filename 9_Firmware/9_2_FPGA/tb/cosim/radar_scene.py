@@ -32,11 +32,23 @@ F_CARRIER = 10.5e9        # 10.5 GHz carrier
 C_LIGHT = 3.0e8           # Speed of light (m/s)
 WAVELENGTH = C_LIGHT / F_CARRIER  # ~0.02857 m
 
-# Chirp parameters
-F_IF = 120e6              # IF frequency (120 MHz)
-CHIRP_BW = 20e6           # Chirp bandwidth (30 MHz -> 10 MHz = 20 MHz sweep)
-F_CHIRP_START = 30e6      # Chirp start frequency (relative to IF)
-F_CHIRP_END = 10e6        # Chirp end frequency (relative to IF)
+# Chirp parameters.
+#
+# End-to-end frequency plan (TX-I, 2026-04-28):
+#   DAC LUT  : 10..30 MHz @ fs_dac=120 MHz (plfm_chirp_controller.v;
+#                                            Hilbert-confirmed for both
+#                                            long and short LUTs)
+#   TX upmix : LO=10.500 GHz (adf4382a_manager.h:35), high-side
+#              -> RF transmitted: 10.510..10.530 GHz
+#   RX downmix: LO=10.380 GHz (adf4382a_manager.h:36), high-side
+#               -> IF at ADC:    130..150 MHz
+#   DDC NCO  : 120 MHz exactly (ddc_400m.v:201)
+#              -> baseband:     10..30 MHz
+F_IF = 120e6              # DDC NCO frequency (120 MHz)
+F_BASEBAND_LOW = 10e6     # DAC chirp baseband low-edge frequency
+CHIRP_BW = 20e6           # Chirp bandwidth (10 MHz -> 30 MHz upchirp = 20 MHz sweep)
+F_CHIRP_START = F_BASEBAND_LOW                  # 10 MHz at DAC baseband
+F_CHIRP_END   = F_BASEBAND_LOW + CHIRP_BW       # 30 MHz at DAC baseband
 
 # Sampling
 FS_ADC = 400e6            # ADC sample rate (400 MSPS)
@@ -47,23 +59,28 @@ ADC_BITS = 8              # ADC resolution
 T_LONG_CHIRP = 30e-6      # 30 us long chirp duration
 T_SHORT_CHIRP = 0.5e-6    # 0.5 us short chirp
 T_LISTEN_LONG = 137e-6    # 137 us listening window
-T_PRI_LONG = 167e-6       # 30 us chirp + 137 us listen
-T_PRI_SHORT = 175e-6      # staggered short-PRI sub-frame
+T_PRI_LONG = 167e-6       # 30 us chirp + 137 us listen   (sub-frame 2: LONG)
+T_PRI_SHORT = 175e-6      # 1 us chirp + 174 us listen    (sub-frame 0: SHORT)
+T_PRI_MEDIUM = 161e-6     # 5 us chirp + 156 us listen    (sub-frame 1: MEDIUM, PR-Q stagger)
 N_SAMPLES_LISTEN = int(T_LISTEN_LONG * FS_ADC)  # 54800 samples
 
 # Processing chain
+# Must stay in sync with radar_params.vh: RP_FFT_SIZE=2048, RP_NUM_RANGE_BINS=512,
+# RP_CHIRPS_PER_FRAME=48, RP_NUM_DOPPLER_BINS=48 (PR-F: 3 sub-frames x 16).
 CIC_DECIMATION = 4
-FFT_SIZE = 1024
-RANGE_BINS = 64
+FFT_SIZE = 2048
+RANGE_BINS = 512
 DOPPLER_FFT_SIZE = 16      # Per sub-frame
-DOPPLER_TOTAL_BINS = 32    # Total output bins (2 sub-frames x 16)
+NUM_SUBFRAMES = 3          # SHORT, MEDIUM, LONG
+DOPPLER_TOTAL_BINS = NUM_SUBFRAMES * DOPPLER_FFT_SIZE  # 48
 CHIRPS_PER_SUBFRAME = 16
-CHIRPS_PER_FRAME = 32
+CHIRPS_PER_FRAME = NUM_SUBFRAMES * CHIRPS_PER_SUBFRAME  # 48
 
 # Derived
 RANGE_RESOLUTION = C_LIGHT / (2 * CHIRP_BW)  # 7.5 m
 MAX_UNAMBIGUOUS_RANGE = C_LIGHT * T_LISTEN_LONG / 2  # ~20.55 km
 VELOCITY_RESOLUTION_LONG = WAVELENGTH / (2 * CHIRPS_PER_SUBFRAME * T_PRI_LONG)
+VELOCITY_RESOLUTION_MEDIUM = WAVELENGTH / (2 * CHIRPS_PER_SUBFRAME * T_PRI_MEDIUM)
 VELOCITY_RESOLUTION_SHORT = WAVELENGTH / (2 * CHIRPS_PER_SUBFRAME * T_PRI_SHORT)
 
 # Short chirp LUT (60 entries, 8-bit unsigned)
@@ -151,12 +168,13 @@ def generate_if_chirp(n_samples, chirp_bw=CHIRP_BW, f_if=F_IF, fs=FS_ADC):
     chirp_q = []
     chirp_rate = chirp_bw / (n_samples / fs)  # Hz/s
 
+    # IF chirp starts at f_if + F_BASEBAND_LOW and sweeps up over chirp_bw,
+    # i.e. 130..150 MHz for the nominal high-side / 120 MHz NCO chain.
+    f_lo = f_if + F_BASEBAND_LOW
     for n in range(n_samples):
         t = n / fs
-        # Instantaneous frequency: f_if - chirp_bw/2 + chirp_rate * t
-        # Phase: integral of 2*pi*f(t)*dt
-        _f_inst = f_if - chirp_bw / 2 + chirp_rate * t
-        phase = 2 * math.pi * (f_if - chirp_bw / 2) * t + math.pi * chirp_rate * t * t
+        _f_inst = f_lo + chirp_rate * t
+        phase = 2 * math.pi * f_lo * t + math.pi * chirp_rate * t * t
         chirp_i.append(math.cos(phase))
         chirp_q.append(math.sin(phase))
 
@@ -186,10 +204,10 @@ def generate_reference_chirp_q15(n_fft=FFT_SIZE, chirp_bw=CHIRP_BW, _f_if=F_IF, 
 
     for n in range(chirp_samples):
         t = n / FS_SYS
-        # After DDC, the chirp is at baseband
-        # The beat frequency from a target at delay tau is: f_beat = chirp_rate * tau
-        # Reference chirp is the TX chirp at baseband (zero delay)
-        phase = math.pi * chirp_rate * t * t
+        # After DDC, the chirp is at baseband F_BASEBAND_LOW..(F_BASEBAND_LOW+BW),
+        # i.e. 10..30 MHz for the nominal chain. Reference chirp is the TX chirp
+        # at baseband (zero delay). Phase formula must match gen_chirp_mem.py.
+        phase = 2 * math.pi * F_BASEBAND_LOW * t + math.pi * chirp_rate * t * t
         re_val = round(32767 * 0.9 * math.cos(phase))
         im_val = round(32767 * 0.9 * math.sin(phase))
         ref_re[n] = max(-32768, min(32767, re_val))
@@ -261,8 +279,10 @@ def generate_adc_samples(targets, n_samples, noise_stddev=3.0,
             t = n / FS_ADC
             t_delayed = n_delayed / FS_ADC
 
-            # Signal at IF: cos(2*pi*f_if*t + pi*chirp_rate*t_delayed^2 + doppler + phase)
-            phase = (2 * math.pi * F_IF * t
+            # Signal at IF: chirp starts at (F_IF + F_BASEBAND_LOW) and sweeps
+            # up by chirp_rate (130..150 MHz for the nominal chain).
+            f_lo_if = F_IF + F_BASEBAND_LOW
+            phase = (2 * math.pi * f_lo_if * t
                      + math.pi * chirp_rate * t_delayed * t_delayed
                      + 2 * math.pi * doppler_hz * t
                      + phase0)
@@ -361,15 +381,18 @@ def generate_baseband_samples(targets, n_samples_baseband, noise_stddev=0.5,
 def generate_doppler_frame(targets, n_chirps=CHIRPS_PER_FRAME,
                            n_range_bins=RANGE_BINS, noise_stddev=0.5, seed=42):
     """
-    Generate a complete Doppler frame (32 chirps x 64 range bins).
+    Generate a complete Doppler frame (48 chirps x N range bins, 3 sub-frames).
 
     Each chirp sees a phase rotation due to target velocity:
       phase_shift_per_chirp = 2*pi * doppler_hz * T_chirp_repeat
 
+    Sub-frame ordering matches chirp_scheduler.v: 0=SHORT, 1=MEDIUM, 2=LONG.
+    Slow-time accumulates each chirp's PRI from the start of the frame.
+
     Args:
         targets: list of Target objects
-        n_chirps: chirps per frame (32)
-        n_range_bins: range bins per chirp (64)
+        n_chirps: chirps per frame (48)
+        n_range_bins: range bins per chirp (default RANGE_BINS=512)
 
     Returns:
         (frame_i, frame_q): [n_chirps][n_range_bins] arrays of signed 16-bit
@@ -408,13 +431,19 @@ def generate_doppler_frame(targets, n_chirps=CHIRPS_PER_FRAME,
             amp = target.amplitude / 4.0
 
             # Doppler phase for this chirp.
-            # The frame uses staggered PRF: chirps 0-15 use the long PRI,
-            # chirps 16-31 use the short PRI.
+            # 3-subframe staggered PRF (chirp_scheduler.v ordering):
+            #   chirps  0..15  -> SHORT PRI
+            #   chirps 16..31  -> MEDIUM PRI (after 16 SHORT)
+            #   chirps 32..47  -> LONG PRI   (after 16 SHORT + 16 MEDIUM)
             if chirp_idx < CHIRPS_PER_SUBFRAME:
-                slow_time_s = chirp_idx * T_PRI_LONG
+                slow_time_s = chirp_idx * T_PRI_SHORT
+            elif chirp_idx < 2 * CHIRPS_PER_SUBFRAME:
+                slow_time_s = (CHIRPS_PER_SUBFRAME * T_PRI_SHORT) + \
+                              ((chirp_idx - CHIRPS_PER_SUBFRAME) * T_PRI_MEDIUM)
             else:
-                slow_time_s = (CHIRPS_PER_SUBFRAME * T_PRI_LONG) + \
-                              ((chirp_idx - CHIRPS_PER_SUBFRAME) * T_PRI_SHORT)
+                slow_time_s = (CHIRPS_PER_SUBFRAME * T_PRI_SHORT) + \
+                              (CHIRPS_PER_SUBFRAME * T_PRI_MEDIUM) + \
+                              ((chirp_idx - 2 * CHIRPS_PER_SUBFRAME) * T_PRI_LONG)
 
             doppler_phase = 2 * math.pi * target.doppler_hz * slow_time_s
             total_phase = doppler_phase + target.phase_deg * math.pi / 180.0
@@ -624,6 +653,23 @@ def generate_all_test_vectors(output_dir=None):
         Target(range_m=1500, velocity_mps=20, rcs_dbsm=5),
     ]
     bb_i, bb_q = generate_baseband_samples(bb_targets, FFT_SIZE, noise_stddev=1.0)
+    # AGC: cosim feeds bb_mf_test directly into the matched filter and bypasses
+    # rx_gain_control.v. Apply the scaling rx_gain_control would have applied
+    # in production — bring the per-frame peak up to ~½ ADC full-scale (16384)
+    # so the FFT chain operates in its dynamic-range sweet spot. Without this,
+    # the bare radar-physics amplitudes (~5 LSB at the modeled ranges) sit
+    # below the /N FFT noise floor and the matched-filter chain correctly but
+    # uselessly produces all-zero output (see project_mf_chain_dynrange_defect_
+    # 2026-05-02 / PR-O.7). The other AGC-relevant paths
+    # (radar_receiver_final → rx_gain_control → matched_filter_multi_segment)
+    # are exercised by tb_rx_gain_control + the system integration TBs.
+    BB_MF_AGC_TARGET_PEAK = 16384
+    peak = max(max((abs(v) for v in bb_i), default=0),
+               max((abs(v) for v in bb_q), default=0))
+    if peak > 0:
+        scale = BB_MF_AGC_TARGET_PEAK / peak
+        bb_i = [max(-32768, min(32767, round(v * scale))) for v in bb_i]
+        bb_q = [max(-32768, min(32767, round(v * scale))) for v in bb_q]
     write_hex_file(os.path.join(output_dir, "bb_mf_test_i.hex"), bb_i, bits=16)
     write_hex_file(os.path.join(output_dir, "bb_mf_test_q.hex"), bb_q, bits=16)
 
